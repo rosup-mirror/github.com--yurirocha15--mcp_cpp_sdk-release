@@ -33,11 +33,8 @@ inline mcp::ClientOptions legacy_client_options() {
     return options;
 }
 
-// ---------------------------------------------------------------------------
-// ScriptedTransport — mock ITransport that queues scripted messages and
-// captures outgoing writes.  Suspends via a strand-wrapped timer when the
-// incoming queue is empty; wakes on enqueue_message() or close().
-// ---------------------------------------------------------------------------
+// Mock ITransport that queues scripted messages and captures outgoing writes. Suspends on a
+// strand-wrapped timer when the incoming queue is empty; wakes on enqueue_message() or close().
 class ScriptedTransport final : public mcp::ITransport {
    public:
     explicit ScriptedTransport(const boost::asio::any_io_executor& executor)
@@ -65,6 +62,14 @@ class ScriptedTransport final : public mcp::ITransport {
             }
         }
     }
+
+    mcp::Task<mcp::IncomingMessage> read_incoming() override {
+        auto message = co_await read_message();
+        co_return mcp::IncomingMessage{.message = std::move(message), .principal = principal_};
+    }
+
+    /// The principal every message read afterwards is tagged with.
+    void set_principal(std::string principal) { principal_ = std::move(principal); }
 
     mcp::Task<void> write_message(std::string_view message) override {
         // Copied first: the caller's view need not outlive a held write.
@@ -112,16 +117,16 @@ class ScriptedTransport final : public mcp::ITransport {
     boost::asio::strand<boost::asio::any_io_executor> strand_;
     boost::asio::steady_timer timer_;
     std::queue<std::string> incoming_;
+    std::string principal_;
     std::vector<std::string> written_;
     std::function<void(std::string_view)> on_write_;
     bool closed_ = false;
     std::atomic<bool> hold_writes_{false};
 };
 
-// ---------------------------------------------------------------------------
-// JSON-RPC message helpers
-// ---------------------------------------------------------------------------
-inline nlohmann::json make_initialize_request(std::string_view id) {
+/// An initialize request whose client declares @p capabilities.
+inline nlohmann::json make_initialize_request(std::string_view id,
+                                              nlohmann::json capabilities = nlohmann::json::object()) {
     return {
         {"jsonrpc", "2.0"},
         {"id", id},
@@ -129,7 +134,7 @@ inline nlohmann::json make_initialize_request(std::string_view id) {
         {"params",
          {{"protocolVersion", std::string(mcp::constants::protocol::g_LATEST_LEGACY_PROTOCOL_VERSION)},
           {"clientInfo", {{"name", "test-client"}, {"version", "0.1"}}},
-          {"capabilities", nlohmann::json::object()}}}};
+          {"capabilities", std::move(capabilities)}}}};
 }
 
 /// The per-request `_meta` fields a 2026-07-28 request carries.

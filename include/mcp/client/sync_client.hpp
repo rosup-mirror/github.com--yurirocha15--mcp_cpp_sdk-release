@@ -74,7 +74,7 @@ class MCP_API SyncClient {
     /// As Client::connect().
     ConnectResult connect(const Implementation& client_info, const ClientCapabilities& capabilities);
     /// As Client::send_request().
-    nlohmann::json send_request(std::string_view method, const std::optional<nlohmann::json>& params,
+    nlohmann::json send_request(std::string_view method, std::optional<nlohmann::json> params,
                                 const RequestOptions& request_options = {});
     /// As Client::listen(); read the stream through Subscription::sync().
     Subscription listen(const SubscriptionFilter& filter, const RequestOptions& request_options = {});
@@ -120,6 +120,21 @@ class MCP_API SyncClient {
                                const RequestOptions& request_options = {});
     /// As Client::complete().
     CompleteResult complete(const CompleteParams& params, const RequestOptions& request_options = {});
+    /// As Client::subscribe_resource().
+    void subscribe_resource(const std::string& uri, const RequestOptions& request_options = {});
+    /// As Client::unsubscribe_resource().
+    void unsubscribe_resource(const std::string& uri, const RequestOptions& request_options = {});
+    /**
+     * @brief As Client::set_log_level().
+     *
+     * @deprecated Protocol revision 2026-07-28 deprecates logging (SEP-2577). See the Deprecations
+     * guide.
+     */
+    MCP_DEPRECATED(
+        "SEP-2577: Logging is deprecated since protocol revision 2026-07-28; earliest "
+        "removal: first revision released on or after 2027-07-28; log to stderr on stdio "
+        "and use OpenTelemetry for observability")
+    void set_log_level(LoggingLevel level, const RequestOptions& request_options = {});
     /// As Client::ping().
     void ping();
     /// As Client::cancel().

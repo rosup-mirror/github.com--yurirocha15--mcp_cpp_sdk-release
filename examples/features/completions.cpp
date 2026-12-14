@@ -2,10 +2,11 @@
 /// @brief Demonstrates Server::set_completion_provider() and Client::complete().
 ///
 /// This example shows:
-/// - A server that registers a tool with arguments supporting completion
+/// - A server that registers a prompt whose arguments support completion
 /// - A server that sets up a completion provider handler
 /// - A client that calls complete() to get argument completion suggestions
 /// - The completion flow: client sends partial argument, server returns suggestions
+/// - A completion for the argument of a resource template, named by a ResourceTemplateReference
 
 #include <mcp/client/client.hpp>
 #include <mcp/core/async.hpp>
@@ -20,7 +21,9 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace asio = boost::asio;
@@ -32,47 +35,24 @@ int main() {
         asio::io_context io_ctx;
         bool client_ok = false;
 
-        // ========== SERVER SETUP ==========
-        ServerCapabilities server_caps;
-        server_caps.tools = ServerCapabilities::ToolsCapability{};
-
         Implementation server_info;
         server_info.name = "completions-server";
         server_info.version = "1.0.0";
 
-        Server server(server_info, server_caps);
+        Server server(server_info, ServerCapabilities{});
 
-        // ========== TOOL REGISTRATION ==========
-        // Define a tool with arguments that support completion
-        nlohmann::json tool_schema = {
-            {"type", "object"},
-            {
-                "properties",
-                {
-                    {"language", {{"type", "string"}, {"description", "Programming language"}}},
-                    {"framework", {{"type", "string"}, {"description", "Framework name"}}},
-                },
-            },
-            {"required", nlohmann::json::array({"language"})},
-        };
-
-        server.add_tool<nlohmann::json, nlohmann::json>(
-            "code_analyzer", "Analyzes code in a specific language and framework", tool_schema,
-            [](const nlohmann::json& args) -> Task<nlohmann::json> {
-                std::string language = args.at("language").get<std::string>();
-                std::string framework = args.value("framework", "");
-
-                std::cout << "Tool: Analyzing code in " << language;
-                if (!framework.empty()) {
-                    std::cout << " with " << framework;
+        // Completions suggest values for the arguments of a prompt or a resource template.
+        server.add_text_prompt(
+            "code_analyzer", "Analyzes code in a specific language and framework",
+            {PromptArgument{
+                 .name = "language", .description = "Programming language", .required = true},
+             PromptArgument{.name = "framework", .description = "Framework name"}},
+            [](const Server::PromptArguments& args) {
+                std::string text = "Analyze this code, written in " + args.at("language");
+                if (const auto framework = args.find("framework"); framework != args.end()) {
+                    text += " with " + framework->second;
                 }
-                std::cout << "\n";
-
-                co_return nlohmann::json{
-                    {"status", "analyzed"},
-                    {"language", language},
-                    {"framework", framework},
-                };
+                return text;
             });
 
         // ========== COMPLETION PROVIDER ==========
@@ -82,32 +62,47 @@ int main() {
 
             CompleteResult result;
 
-            // Provide completions based on argument name
+            // docs-begin: completion-resource-server
+            // A ResourceTemplateReference names the URI template whose argument is completed.
+            if (const auto* tmpl = std::get_if<ResourceTemplateReference>(&params.ref)) {
+                if (tmpl->uri == "mcp://logs/{node}") {
+                    for (const std::string node : {"web-1", "web-2", "db-1"}) {
+                        if (node.starts_with(params.argument.value)) {
+                            result.completion.values.push_back(node);
+                        }
+                    }
+                }
+                co_return result;
+            }
+            // docs-end: completion-resource-server
+
+            // Only the arguments of the code_analyzer prompt have suggestions.
+            const auto* prompt = std::get_if<PromptReference>(&params.ref);
+            if (prompt == nullptr || prompt->name != "code_analyzer") {
+                co_return result;
+            }
+
             if (params.argument.name == "language") {
-                // Language completions
                 std::vector<std::string> languages = {
                     "C++",  "C",  "Python", "JavaScript", "TypeScript",
                     "Java", "Go", "Rust",   "Ruby",       "PHP",
                 };
 
-                // Filter by partial match
                 std::string partial = params.argument.value;
                 for (const auto& lang : languages) {
-                    if (lang.starts_with(partial)) {  // Starts with partial
+                    if (lang.starts_with(partial)) {
                         result.completion.values.push_back(lang);
                     }
                 }
             } else if (params.argument.name == "framework") {
-                // Framework completions
                 std::vector<std::string> frameworks = {
                     "React",  "Vue",     "Angular", "Django", "Flask",
                     "Spring", "Express", "FastAPI", "Rails",  "Laravel",
                 };
 
-                // Filter by partial match
                 std::string partial = params.argument.value;
                 for (const auto& fw : frameworks) {
-                    if (fw.starts_with(partial)) {  // Starts with partial
+                    if (fw.starts_with(partial)) {
                         result.completion.values.push_back(fw);
                     }
                 }
@@ -120,7 +115,6 @@ int main() {
         // ========== TRANSPORT & RUN ==========
         auto [client_transport, server_transport] = make_memory_transport_pair(io_ctx.get_executor());
 
-        // Spawn server coroutine
         asio::co_spawn(
             io_ctx,
             [&]() -> Task<void> {
@@ -132,12 +126,10 @@ int main() {
             },
             asio::detached);
 
-        // Spawn client coroutine
         asio::co_spawn(
             io_ctx,
             [&]() -> Task<void> {
                 try {
-                    // Create client
                     std::cout << "Client: Creating client\n";
                     Client client(client_transport, io_ctx.get_executor());
 
@@ -145,7 +137,6 @@ int main() {
                     client_info.name = "completions-client";
                     client_info.version = "1.0.0";
 
-                    // Connect to server
                     std::cout << "Client: Connecting to server\n";
                     {
                         auto init_result = co_await client.connect(client_info, ClientCapabilities{});
@@ -205,6 +196,24 @@ int main() {
                               << " language completions:\n";
                     for (const auto& val : all_lang_result.completion.values) {
                         std::cout << "  - " << val << "\n";
+                    }
+
+                    // Test 4: Complete the argument of a resource template
+                    std::cout << "\n--- Test 4: Node completions for 'web' ---\n";
+                    // docs-begin: completion-resource-client
+                    CompleteParams node_params;
+                    node_params.ref = ResourceTemplateReference{.uri = "mcp://logs/{node}"};
+                    node_params.argument = {.name = "node", .value = "web"};
+
+                    auto node_result = co_await client.complete(node_params);
+                    // docs-end: completion-resource-client
+                    std::cout << "Client: Received " << node_result.completion.values.size()
+                              << " node completions:\n";
+                    for (const auto& val : node_result.completion.values) {
+                        std::cout << "  - " << val << "\n";
+                    }
+                    if (node_result.completion.values.size() != 2) {
+                        throw std::runtime_error("expected two node completions");
                     }
 
                     std::cout << "\nClient: All completion tests completed successfully\n";

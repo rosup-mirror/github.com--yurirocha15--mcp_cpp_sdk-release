@@ -361,7 +361,7 @@ TEST(AuthMetadataPolicyTest, AllowListEntryCaseDoesNotHaveToMatchTheUrl) {
 TEST(AuthMetadataPolicyTest, OriginAllowanceCallbackReceivesTheCanonicalOrigin) {
     mcp::auth::MetadataFetchPolicy policy;
     std::string observed;
-    policy.origin_allowance = [&observed](const std::string& origin) {
+    policy.origin_allowance = [&observed](std::string_view origin) {
         observed = origin;
         return true;
     };
@@ -697,6 +697,19 @@ TEST(AuthMetadataPolicyTest, ExtractsOriginsWithoutNormalizing) {
     EXPECT_EQ(mcp::auth::metadata_url_origin("https://AS.test:8443/a/b?c=d"), "https://AS.test:8443");
     EXPECT_EQ(mcp::auth::metadata_url_origin("http://127.0.0.1:9000"), "http://127.0.0.1:9000");
     EXPECT_TRUE(mcp::auth::metadata_url_origin("not-a-url").empty());
+}
+
+TEST(AuthMetadataPolicyTest, CanonicalOriginsIgnoreCaseAndDefaultPorts) {
+    using mcp::auth::canonical_metadata_url_origin;
+    EXPECT_EQ(canonical_metadata_url_origin("HTTPS://AS.Test/a/b?c=d"), "https://as.test");
+    EXPECT_EQ(canonical_metadata_url_origin("https://as.test:443/mcp"), "https://as.test");
+    EXPECT_EQ(canonical_metadata_url_origin("http://as.test:80"), "http://as.test");
+    EXPECT_EQ(canonical_metadata_url_origin("https://as.test:80/mcp"), "https://as.test:80");
+    EXPECT_EQ(canonical_metadata_url_origin("http://as.test:8080/"), "http://as.test:8080");
+    EXPECT_NE(canonical_metadata_url_origin("https://as.test.attacker.test"),
+              canonical_metadata_url_origin("https://as.test"));
+    EXPECT_TRUE(canonical_metadata_url_origin("not-a-url").empty());
+    EXPECT_TRUE(canonical_metadata_url_origin("https://as.test:port/mcp").empty());
 }
 
 }  // namespace auth_challenge_test

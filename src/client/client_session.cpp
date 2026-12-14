@@ -9,30 +9,31 @@
 namespace mcp {
 
 Task<nlohmann::json> Client::Impl::request(std::shared_ptr<Impl> state, std::string_view method,
-                                           const std::optional<nlohmann::json>& params,
+                                           std::optional<nlohmann::json> params,
                                            const RequestOptions& request_options, bool declare_tasks,
                                            std::shared_ptr<bool> answered_input) {
     if (request_options.on_progress) {
         return request_with_progress(std::move(state), std::make_shared<const std::string>(method),
-                                     params.value_or(nlohmann::json()), request_options, declare_tasks,
-                                     std::move(answered_input));
+                                     std::move(params).value_or(nlohmann::json()), request_options,
+                                     declare_tasks, std::move(answered_input));
     }
     const auto modern_version = state->modern_version();
     if (!modern_version) {
-        return request_wire(std::move(state), method, params, request_options, false);
+        return request_wire(std::move(state), method, std::move(params), request_options, false);
     }
     reject_removed_method(*modern_version, method);
     declare_tasks = declare_tasks || method.starts_with("tasks/");
     if (supports_input_required(method)) {
         return resume_input_required(std::move(state), std::make_shared<const std::string>(method),
-                                     params, request_options,
+                                     std::move(params), request_options,
                                      std::make_shared<const std::string>(*modern_version),
                                      declare_tasks, std::move(answered_input));
     }
     auto modern_params =
-        state->with_request_meta(*modern_version, params, request_options.log_level, declare_tasks);
+        state->with_request_meta(*modern_version, std::move(params), request_options.log_level,
+                                 declare_tasks, request_options.input_answerer.get());
     return checked_result(
-        request_wire(std::move(state), method, modern_params, request_options, false));
+        request_wire(std::move(state), method, std::move(modern_params), request_options, false));
 }
 
 Task<nlohmann::json> Client::Impl::cacheable_request(std::shared_ptr<Impl> state,
@@ -46,7 +47,7 @@ Task<nlohmann::json> Client::Impl::cacheable_request(std::shared_ptr<Impl> state
     // A closed client fails the call as it would without the cache.
     if (!state->response_cache.enabled() || request_options.cache_mode == CacheMode::eBypass ||
         state->closed.load(std::memory_order_acquire)) {
-        return request(std::move(state), method, params, request_options);
+        return request(std::move(state), method, std::move(params), request_options);
     }
     return cached_request(std::move(state), std::make_shared<const std::string>(method),
                           std::move(params), request_options);
@@ -143,7 +144,7 @@ Task<nlohmann::json> Client::Impl::request_with_progress(
     std::shared_ptr<Impl> state, std::shared_ptr<const std::string> method, nlohmann::json params,
     RequestOptions request_options, bool declare_tasks, std::shared_ptr<bool> answered_input) {
     const auto route = route_progress(state, params, request_options);
-    auto reply = co_await request(state, *method, params, request_options, declare_tasks,
+    auto reply = co_await request(state, *method, std::move(params), request_options, declare_tasks,
                                   std::move(answered_input));
     co_return reply;
 }
@@ -200,7 +201,7 @@ bool Client::Impl::deliver_request_progress(const std::shared_ptr<Impl>& state,
 }
 
 Task<nlohmann::json> Client::Impl::request_wire(std::shared_ptr<Impl> state, std::string_view method,
-                                                const std::optional<nlohmann::json>& params,
+                                                std::optional<nlohmann::json> params,
                                                 const RequestOptions& request_options, bool probe) {
     const auto timeout = request_options.timeout.value_or(state->options.request_timeout);
     if (timeout <= std::chrono::milliseconds::zero()) {
@@ -211,9 +212,12 @@ Task<nlohmann::json> Client::Impl::request_wire(std::shared_ptr<Impl> state, std
     JSONRPCRequest request;
     request.id = RequestId{std::to_string(id)};
     request.method = std::string(method);
-    request.params = params;
-    auto wire =
-        std::make_shared<const std::string>(mcp::detail::dump_json(nlohmann::json(std::move(request))));
+    nlohmann::json message(request);
+    // Added after to_json(), which would copy request.params.
+    if (params) {
+        message["params"] = std::move(*params);
+    }
+    auto wire = std::make_shared<const std::string>(mcp::detail::dump_json(message));
     auto strand = state->strand;
     // Awaiting post(strand) would not rebind a caller-owned coroutine's continuation.
     // Spawn the complete pending-request lifecycle on the client strand instead.
@@ -363,13 +367,12 @@ Task<nlohmann::json> Client::Impl::send_request_wire(std::shared_ptr<Impl> state
     // The wait ends when the timer fires, when a response or failure signals it, and when the
     // deadline is paused or resumed, which moves the timer. Only the last goes back to waiting.
     do {
-        try {
-            co_await pending_request->timer.async_wait(boost::asio::use_awaitable);
-        } catch (const boost::system::system_error& error) {
-            if (error.code() != boost::asio::error::operation_aborted) {
-                erase_pending_request(state, request_correlation_key(id));
-                throw;
-            }
+        boost::system::error_code wait_error;
+        co_await pending_request->timer.async_wait(
+            boost::asio::redirect_error(boost::asio::use_awaitable, wait_error));
+        if (wait_error && wait_error != boost::asio::error::operation_aborted) {
+            erase_pending_request(state, request_correlation_key(id));
+            throw boost::system::system_error(wait_error);
         }
     } while (deadline_moved(state, id));
 
@@ -412,6 +415,7 @@ Task<nlohmann::json> Client::Impl::send_request_wire(std::shared_ptr<Impl> state
     }
 
     if (error) {
+        state->remember_required_url_elicitations(*error);
         throw McpError(std::move(*error));
     }
     if (write_error) {
@@ -550,13 +554,18 @@ Task<void> Client::Impl::read_loop(std::shared_ptr<Impl> state) {
 
 void Client::Impl::dispatch_message(const std::shared_ptr<Impl>& state, const std::string& raw) {
     try {
-        if (detail::exceeds_json_depth(raw)) {
-            throw McpError(mcp::constants::jsonrpc::g_PARSE_ERROR,
-                           "JSON-RPC message nests deeper than " +
-                               std::to_string(mcp::detail::constants::peer_json::g_MAX_DEPTH) +
-                               " levels");
+        nlohmann::json json_message;
+        if (!detail::parse_json_fast(raw, json_message)) {
+            // nlohmann::json, which has no depth bound, handles the inputs the fast parser leaves
+            // out and reports invalid text.
+            if (detail::exceeds_json_depth(raw)) {
+                throw McpError(mcp::constants::jsonrpc::g_PARSE_ERROR,
+                               "JSON-RPC message nests deeper than " +
+                                   std::to_string(mcp::detail::constants::peer_json::g_MAX_DEPTH) +
+                                   " levels");
+            }
+            json_message = nlohmann::json::parse(raw);
         }
-        auto json_message = nlohmann::json::parse(raw);
 
         if (!json_message.is_object()) {
             throw McpError(mcp::constants::jsonrpc::g_INVALID_REQUEST,
@@ -578,7 +587,7 @@ void Client::Impl::dispatch_message(const std::shared_ptr<Impl>& state, const st
         }
 
         if (has_id && !has_method) {
-            dispatch_response(state, json_message);
+            dispatch_response(state, std::move(json_message));
         } else if (has_id && has_method) {
             // dispatch_incoming_request is detached, so anything that throws inside it is
             // swallowed and the peer never hears back. Reject an unusable id here, where the
@@ -627,8 +636,7 @@ void Client::Impl::report_protocol_error(const std::shared_ptr<Impl>& state, int
     }
 }
 
-void Client::Impl::dispatch_response(const std::shared_ptr<Impl>& state,
-                                     const nlohmann::json& json_message) {
+void Client::Impl::dispatch_response(const std::shared_ptr<Impl>& state, nlohmann::json json_message) {
     const auto& id = json_message.at("id");
     if (!detail::is_request_id(id)) {
         return;
@@ -671,7 +679,7 @@ void Client::Impl::dispatch_response(const std::shared_ptr<Impl>& state,
             };
         }
     } else {
-        iter->second->result = json_message.at("result");
+        iter->second->result = std::move(json_message.at("result"));
     }
 
     iter->second->completed = true;
@@ -708,7 +716,7 @@ void Client::Impl::dispatch_notification(const std::shared_ptr<Impl>& state,
         return;
     }
 
-    NotificationCallback callback;
+    NotificationHandler callback;
     {
         std::scoped_lock lock(state->handlers_mutex);
         auto iter = state->notification_handlers.find(method);
@@ -753,6 +761,9 @@ Task<void> Client::Impl::dispatch_incoming_request(std::shared_ptr<Impl> state,
     if (request_handler) {
         auto params = detail::has_json_value(json_message, "params") ? json_message.at("params")
                                                                      : nlohmann::json::object();
+        if (method == methods::g_ELICITATION_CREATE) {
+            state->remember_url_elicitation(params);
+        }
         nlohmann::json error_payload;
         nlohmann::json result;
         try {
@@ -883,10 +894,12 @@ void Client::Impl::fail_pending_requests(const std::shared_ptr<Impl>& state, con
     }
 }
 
-std::optional<nlohmann::json> Client::Impl::with_request_meta(
-    const std::string& version, const std::optional<nlohmann::json>& params,
-    const std::optional<LoggingLevel>& level, bool declare_tasks) const {
-    nlohmann::json merged = params ? *params : nlohmann::json::object();
+std::optional<nlohmann::json> Client::Impl::with_request_meta(const std::string& version,
+                                                              std::optional<nlohmann::json> params,
+                                                              const std::optional<LoggingLevel>& level,
+                                                              bool declare_tasks,
+                                                              const InputAnswerer* answerer) const {
+    nlohmann::json merged = params ? std::move(*params) : nlohmann::json::object();
     if (merged.is_null()) {
         merged = nlohmann::json::object();
     }
@@ -902,7 +915,8 @@ std::optional<nlohmann::json> Client::Impl::with_request_meta(
         meta = *found;
     }
     meta[std::string(mcp::constants::meta::g_META_PROTOCOL_VERSION)] = version;
-    meta[std::string(mcp::constants::meta::g_META_CLIENT_CAPABILITIES)] = effective_capabilities();
+    meta[std::string(mcp::constants::meta::g_META_CLIENT_CAPABILITIES)] =
+        answerer != nullptr ? answerer->capabilities : effective_capabilities();
     if (declare_tasks || options.tasks == ClientTaskMode::eAuto) {
         auto& extensions =
             meta[std::string(mcp::constants::meta::g_META_CLIENT_CAPABILITIES)]["extensions"];
@@ -918,6 +932,7 @@ std::optional<nlohmann::json> Client::Impl::with_request_meta(
         meta[std::string(mcp::constants::meta::g_META_CLIENT_INFO)] = client_info;
     }
     if (level) {
+        deprecations.report(DeprecatedFeature::eLogging);
         meta[std::string(mcp::constants::meta::g_META_LOG_LEVEL)] = *level;
     }
     merged["_meta"] = std::move(meta);

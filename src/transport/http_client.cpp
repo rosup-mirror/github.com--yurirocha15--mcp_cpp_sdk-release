@@ -1,5 +1,6 @@
 #include "mcp/detail/constants.hpp"
 #include "mcp/detail/json/peer_json.hpp"
+#include "mcp/detail/net/application_headers.hpp"
 #include "mcp/detail/net/header_value.hpp"
 #include "mcp/detail/net/http_connect.hpp"
 #include "mcp/detail/net/network_failure.hpp"
@@ -10,6 +11,7 @@
 #include "mcp/detail/protocol/request_meta.hpp"
 #include "mcp/detail/text/diagnostic_text.hpp"
 #include "mcp/detail/transport/http_request_metadata.hpp"
+#include "mcp/detail/transport/sse_decoder.hpp"
 
 #include <mcp/core/async.hpp>
 #include <mcp/core/constants.hpp>
@@ -57,123 +59,23 @@ namespace net = boost::asio;
 
 namespace {
 
-/// Reads a text/event-stream body in the pieces the network delivers it and returns the data of each
-/// event as soon as its terminating blank line arrives. It keeps the last event id and the
-/// reconnection time the server asked for, which a resume needs; comment lines and other fields are
-/// skipped. As the SSE standard has it, CRLF, LF and CR each end a line, an `id` counts once its
-/// event has arrived whole, and an event the stream ends inside of is dropped.
-class SseDecoder {
-   public:
-    SseDecoder() = default;
-    /// A decoder for a stream resumed after the event @p last_id.
-    explicit SseDecoder(std::string last_id) : last_id_(last_id), id_buffer_(std::move(last_id)) {}
-
-    /// The id of the last whole event that named one, which a resume sends as Last-Event-ID.
-    [[nodiscard]] const std::string& last_id() const { return last_id_; }
-
-    /// The reconnection time a `retry` field asked for, if one did.
-    [[nodiscard]] std::optional<std::chrono::milliseconds> retry() const { return retry_; }
-
-    /// Whether the stream carried an event or an event id.
-    [[nodiscard]] bool carried_anything() const { return carried_anything_; }
-
-    std::vector<std::string> feed(std::string_view chunk) {
-        std::vector<std::string> events;
-        for (const char symbol : chunk) {
-            // The LF of a CRLF, which may come in the next chunk, ends no line of its own.
-            const bool second_of_crlf = symbol == '\n' && after_carriage_return_;
-            after_carriage_return_ = symbol == '\r';
-            if (second_of_crlf) {
-                continue;
-            }
-            if (symbol != '\n' && symbol != '\r') {
-                line_.push_back(symbol);
-                if (line_.size() > mcp::detail::constants::http_client::g_MAX_MODERN_MESSAGE_BYTES) {
-                    throw TransportError(TransportError::Kind::eProtocol,
-                                         "An SSE line from the server is too long");
-                }
-                continue;
-            }
-            consume_line(events);
-        }
-        return events;
-    }
-
-   private:
-    void consume_line(std::vector<std::string>& events) {
-        if (line_.empty()) {
-            // The blank line ends the event: its id, or the one before, becomes the stream's.
-            if (id_named_) {
-                last_id_ = id_buffer_;
-                id_named_ = false;
-                carried_anything_ = true;
-            }
-            if (!payload_.empty()) {
-                events.push_back(std::move(payload_));
-                payload_.clear();
-                carried_anything_ = true;
-            }
-        } else if (const auto id = field_value("id:")) {
-            const std::string_view value = *id;
-            // An id holding NUL is ignored, as the SSE standard has it.
-            if (value.find('\0') == std::string_view::npos) {
-                id_buffer_.assign(value.data(), value.size());
-                id_named_ = true;
-            }
-        } else if (const auto retry = field_value("retry:")) {
-            const std::string_view value = *retry;
-            if (!value.empty() && value.size() <= g_max_retry_digits &&
-                value.find_first_not_of("0123456789") == std::string_view::npos) {
-                retry_ = std::chrono::milliseconds(std::stoll(std::string(value)));
-            }
-        } else if (const auto data = field_value("data:")) {
-            const std::string_view value = *data;
-            if (payload_.size() + value.size() + 1 >
-                mcp::detail::constants::http_client::g_MAX_MODERN_MESSAGE_BYTES) {
-                throw TransportError(TransportError::Kind::eProtocol,
-                                     "An SSE event from the server is too long");
-            }
-            if (!payload_.empty()) {
-                payload_.push_back('\n');
-            }
-            payload_.append(value.data(), value.size());
-        }
-        line_.clear();
-    }
-
-    /// The value of the line when it is the field @p name, which ends with its colon: the rest of
-    /// the line, less one leading space.
-    [[nodiscard]] std::optional<std::string_view> field_value(std::string_view name) const {
-        std::string_view line = line_;
-        if (!line.starts_with(name)) {
-            return std::nullopt;
-        }
-        line.remove_prefix(name.size());
-        if (!line.empty() && line.front() == ' ') {
-            line.remove_prefix(1);
-        }
-        return line;
-    }
-
-    /// Longest `retry` value read, in digits: past this the field is ignored.
-    static constexpr std::size_t g_max_retry_digits = 9;
-
-    std::string line_;
-    std::string payload_;
-    std::string last_id_;
-    /// The id named since the last blank line, which counts once that event ends.
-    std::string id_buffer_;
-    bool id_named_ = false;
-    bool after_carriage_return_ = false;
-    bool carried_anything_ = false;
-    std::optional<std::chrono::milliseconds> retry_;
-};
+using detail::SseDecoder;
 
 /// The call cannot be sent as it stands, which is its caller's error rather than a failed write.
 class UnsendableCall : public std::runtime_error {
    public:
     using std::runtime_error::runtime_error;
 };
+
+/// A message the client wrote, parsed as nlohmann::json::parse() parses it, and discarded when it is
+/// not JSON. It is the client's own text, so no depth limit applies.
+nlohmann::json parse_own_message(std::string_view message) {
+    nlohmann::json parsed;
+    if (detail::parse_json_fast(message, parsed)) {
+        return parsed;
+    }
+    return nlohmann::json::parse(message, nullptr, false);
+}
 
 /// One request or notification sent the way protocol revision 2026-07-28 sends it: its own HTTP
 /// POST on its own connection, with the headers that mirror the body.
@@ -187,7 +89,7 @@ struct ModernCall {
     /// For a call made on behalf of another (a schema refresh): that call's key.
     std::string owner_key;
     nlohmann::json id;
-    std::function<std::string()> bearer_token_provider;
+    detail::ApplicationHeaders application_headers;
     /// Whether notifications and the final response are handed to the reader. A schema refresh
     /// keeps its answers to itself.
     bool forward{true};
@@ -216,6 +118,8 @@ struct ModernCall {
     // Held here, not in the coroutine's frame: GCC 11 mishandles a std::string that lives across
     // a suspension point there.
     SseDecoder decoder;
+    /// The largest message the call reads, as set when the call opened.
+    std::size_t max_message_bytes{mcp::detail::constants::http_client::g_DEFAULT_MAX_MESSAGE_BYTES};
     std::string response_body;
     beast::flat_buffer buffer;
     std::unique_ptr<http::response_parser<http::buffer_body>> parser;
@@ -226,12 +130,7 @@ struct ModernCall {
 }  // namespace
 
 struct HttpClientTransport::Impl {
-    struct ParsedUrl {
-        std::string host;  ///< An IPv6 literal without its brackets.
-        std::string port;
-        std::string path;  ///< The request target: the path and query, never empty.
-        bool https{false};
-    };
+    using ParsedUrl = detail::HttpUrl;
 
     struct SharedState {
         explicit SharedState(net::strand<net::any_io_executor>& strand)
@@ -286,8 +185,11 @@ struct HttpClientTransport::Impl {
             std::shared_ptr<const detail::ConnectPlan> plan;
             std::chrono::steady_clock::time_point since;
         };
-        /// The kept connections, the most recently used last. Touched on the strand only.
+        /// The kept connections, the most recently used last, and how many are kept. Touched on
+        /// the strand only.
         std::deque<IdleConnection> idle_connections;
+        std::size_t max_idle_connections =
+            mcp::detail::constants::http_client::g_DEFAULT_MAX_IDLE_CONNECTIONS;
 
         /// Keeps @p stream for a later request made the way @p plan says, closing the oldest kept
         /// connection when there are as many as are kept.
@@ -300,13 +202,21 @@ struct HttpClientTransport::Impl {
                 detail::close_connection(*idle_connections.front().stream);
                 idle_connections.pop_front();
             }
-            if (idle_connections.size() >=
-                mcp::detail::constants::http_client::g_MAX_IDLE_CONNECTIONS) {
+            if (max_idle_connections == 0) {
+                detail::close_connection(*stream);
+                return;
+            }
+            close_idle_connections_over(max_idle_connections - 1);
+            idle_connections.push_back(
+                IdleConnection{.stream = std::move(stream), .plan = std::move(plan), .since = now});
+        }
+
+        /// Closes the oldest kept connections until at most @p count are left.
+        void close_idle_connections_over(std::size_t count) {
+            while (idle_connections.size() > count) {
                 detail::close_connection(*idle_connections.front().stream);
                 idle_connections.pop_front();
             }
-            idle_connections.push_back(
-                IdleConnection{.stream = std::move(stream), .plan = std::move(plan), .since = now});
         }
 
         /// The most recently used kept connection made the way @p plan says that the server has
@@ -369,7 +279,7 @@ struct HttpClientTransport::Impl {
         std::string path;
         std::string authority;
         std::shared_ptr<const detail::ConnectPlan> plan;
-        std::function<std::string()> bearer_token_provider;
+        detail::ApplicationHeaders application_headers;
     };
 
     Impl(const net::any_io_executor& executor, const std::string& url)
@@ -386,62 +296,7 @@ struct HttpClientTransport::Impl {
     }
 
     static ParsedUrl parse_url(const std::string& url) {
-        ParsedUrl parsed;
-        const auto scheme = detail::http_url_scheme(url);
-        if (!scheme) {
-            throw std::invalid_argument("HttpClientTransport URL must start with http:// or https://");
-        }
-        parsed.https = scheme->https;
-
-        // The authority ends where the path, query or fragment begins. The fragment is never
-        // sent, and a query needs the root path.
-        const auto rest = url.substr(scheme->prefix_length);
-        const auto authority_end = rest.find_first_of("/?#");
-        auto authority = rest.substr(0, authority_end);
-        parsed.path = authority_end == std::string::npos ? "" : rest.substr(authority_end);
-        if (const auto fragment = parsed.path.find('#'); fragment != std::string::npos) {
-            parsed.path.erase(fragment);
-        }
-        if (parsed.path.empty() || parsed.path.front() != '/') {
-            parsed.path.insert(0, "/");
-        }
-        if (authority.find('@') != std::string::npos) {
-            throw std::invalid_argument(
-                "HttpClientTransport URL must not carry credentials; use "
-                "set_bearer_token_provider()");
-        }
-
-        parsed.port = parsed.https ? "443" : "80";
-        if (!authority.empty() && authority.front() == '[') {
-            const auto closing = authority.find(']');
-            if (closing == std::string::npos ||
-                (closing + 1 < authority.size() && authority[closing + 1] != ':')) {
-                throw std::invalid_argument("HttpClientTransport URL has a malformed IPv6 host");
-            }
-            parsed.host = authority.substr(1, closing - 1);
-            if (closing + 1 < authority.size()) {
-                parsed.port = authority.substr(closing + 2);
-                if (parsed.port.empty()) {
-                    throw std::invalid_argument("HttpClientTransport URL contains empty port");
-                }
-            }
-        } else {
-            const std::size_t colon_position = authority.find(':');
-            if (colon_position == std::string::npos) {
-                parsed.host = std::move(authority);
-            } else {
-                parsed.host = authority.substr(0, colon_position);
-                parsed.port = authority.substr(colon_position + 1);
-                if (parsed.port.empty()) {
-                    throw std::invalid_argument("HttpClientTransport URL contains empty port");
-                }
-            }
-        }
-
-        if (parsed.host.empty()) {
-            throw std::invalid_argument("HttpClientTransport URL is missing host");
-        }
-        return parsed;
+        return detail::parse_http_url(url, "HttpClientTransport");
     }
 
     /// Builds how the next connections are made from the current settings. Callers hold
@@ -616,7 +471,8 @@ struct HttpClientTransport::Impl {
     /// The terms of the initialize result @p response carries for the initialize @p sent, as
     /// JSON or in an event, or nullopt when it carries none.
     static std::optional<nlohmann::json> initialize_terms(const StringResponse& response,
-                                                          const std::string& sent) {
+                                                          const std::string& sent,
+                                                          std::size_t max_message_bytes) {
         const auto request = detail::parse_peer_json(sent);
         if (!request.is_object() || !request.contains("id")) {
             return std::nullopt;
@@ -634,7 +490,7 @@ struct HttpClientTransport::Impl {
             return std::nullopt;
         }
         if (starts_with(std::string(content_type->value()), "text/event-stream")) {
-            SseDecoder decoder;
+            SseDecoder decoder(max_message_bytes);
             for (const auto& event : decoder.feed(response.body())) {
                 if (auto terms = answers(event)) {
                     return terms;
@@ -652,7 +508,8 @@ struct HttpClientTransport::Impl {
         if (state->session_terms.is_null()) {
             return false;
         }
-        const auto terms = initialize_terms(response, sent);
+        const auto terms =
+            initialize_terms(response, sent, max_message_bytes.load(std::memory_order_relaxed));
         return terms && *terms != state->session_terms;
     }
 
@@ -729,7 +586,7 @@ struct HttpClientTransport::Impl {
         }
 
         if (starts_with(content_type_header, "text/event-stream")) {
-            SseDecoder decoder;
+            SseDecoder decoder(max_message_bytes.load(std::memory_order_relaxed));
             auto events = decoder.feed(response.body());
             remember_last_event_id(decoder);
             for (auto& event : events) {
@@ -774,13 +631,11 @@ struct HttpClientTransport::Impl {
                 }
 
                 state.timer.expires_at(std::chrono::steady_clock::time_point::max());
-                try {
-                    co_await state.timer.async_wait(net::use_awaitable);
-                } catch (const boost::system::system_error& error) {
-                    if (error.code() != net::error::operation_aborted) {
-                        throw detail::network_failure(error.code(), TransportError::Kind::eIo,
-                                                      "HttpClientTransport");
-                    }
+                boost::system::error_code wait_error;
+                co_await state.timer.async_wait(net::redirect_error(net::use_awaitable, wait_error));
+                if (wait_error && wait_error != net::error::operation_aborted) {
+                    throw detail::network_failure(wait_error, TransportError::Kind::eIo,
+                                                  "HttpClientTransport");
                 }
             }
         } catch (...) {
@@ -789,57 +644,62 @@ struct HttpClientTransport::Impl {
         }
     }
 
-    /// Read the provider once, whole, under the mutex that guards it. Callers pin it at the call
-    /// that starts a request -- write_message() and close(), both on the application thread -- so
-    /// no code path on the strand reads the member itself afterwards.
-    std::function<std::string()> pin_bearer_token_provider() const {
-        std::function<std::string()> provider;
-        {
-            std::scoped_lock lock(provider_mutex);
-            provider = bearer_token_provider;
-        }
-        // A bearer token in clear text can be read and replayed by anyone on the path. A loopback
-        // server is spared the warning: the token never leaves the machine.
-        if (provider && !https && !detail::is_loopback_host(host) &&
+    /// Read the application headers once, whole. Callers pin them at the call that starts a request
+    /// -- write_message() and close(), both on the application thread -- so no code path on the
+    /// strand reads the settings afterwards.
+    detail::ApplicationHeaders pin_application_headers() const {
+        auto pinned = header_settings.pin();
+        // A credential in clear text can be read and replayed by anyone on the path. A loopback
+        // server is spared the warning: the credential never leaves the machine.
+        if (pinned.may_send_authorization() && !https && !detail::is_loopback_host(host) &&
             !plain_bearer_warned.exchange(true, std::memory_order_relaxed)) {
-            warn("Bearer tokens are sent to " + detail::sanitize_for_diagnostics(host) +
+            warn("Authorization headers are sent to " + detail::sanitize_for_diagnostics(host) +
                  " over http:// without TLS; use an https:// URL");
         }
-        return provider;
+        return pinned;
     }
 
     static Task<void> run_write(std::shared_ptr<Impl> impl, std::string message,
-                                std::function<std::string()> bearer_token_provider) {
+                                detail::ApplicationHeaders application_headers) {
         auto& state = *impl->state;
         if (state.closed.load(std::memory_order_acquire)) {
             throw TransportError(TransportError::Kind::eClosed, "HttpClientTransport is closed");
         }
 
         bool handled = false;
-        auto modern_call = impl->route_modern(message, bearer_token_provider, handled);
+        bool session_message = false;
+        std::shared_ptr<ModernCall> call;
+        {
+            auto parsed = parse_own_message(message);
+            call = impl->route_modern(parsed, application_headers, handled);
+            if (!call && !handled && !is_initialize(parsed)) {
+                // initialize starts the session, so it goes alone; every other message of the
+                // session goes on an exchange of its own.
+                call = legacy_call(parsed);
+                session_message = true;
+            }
+        }
         if (handled) {
             co_return;
         }
-        if (modern_call) {
-            co_await run_modern(impl, std::move(modern_call));
-            co_return;
-        }
-        // initialize starts the session, so it goes alone; every other message of the session
-        // goes on an exchange of its own.
-        if (!is_initialize(message)) {
-            co_await run_legacy(impl,
-                                legacy_call(std::move(message), std::move(bearer_token_provider)));
+        if (call) {
+            call->body = std::move(message);
+            if (session_message) {
+                call->application_headers = std::move(application_headers);
+                co_await run_legacy(impl, std::move(call));
+            } else {
+                co_await run_modern(impl, std::move(call));
+            }
             co_return;
         }
 
         while (state.operation_active) {
-            try {
-                co_await state.operation_timer.async_wait(net::use_awaitable);
-            } catch (const boost::system::system_error& error) {
-                if (error.code() != net::error::operation_aborted) {
-                    throw detail::network_failure(error.code(), TransportError::Kind::eIo,
-                                                  "HttpClientTransport");
-                }
+            boost::system::error_code wait_error;
+            co_await state.operation_timer.async_wait(
+                net::redirect_error(net::use_awaitable, wait_error));
+            if (wait_error && wait_error != net::error::operation_aborted) {
+                throw detail::network_failure(wait_error, TransportError::Kind::eIo,
+                                              "HttpClientTransport");
             }
             if (state.closed.load(std::memory_order_acquire)) {
                 throw TransportError(TransportError::Kind::eClosed, "HttpClientTransport is closed");
@@ -860,17 +720,17 @@ struct HttpClientTransport::Impl {
                 !state.initialize_request.empty()) {
                 // The last attempt to replace a forgotten session failed, so this request tries
                 // again before it is sent.
-                co_await reinitialize(impl, bearer_token_provider);
+                co_await reinitialize(impl, application_headers);
                 in_session = !state.session_id.empty();
             }
-            auto response = co_await exchange(impl, *sent, bearer_token_provider);
+            auto response = co_await exchange(impl, *sent, application_headers);
             if (response.result() == http::status::not_found && in_session && !initialize_operation &&
                 state.reinitialize_on_expired_session && !state.initialize_request.empty()) {
                 // The server no longer knows the session: a new one is started with the initialize
                 // that began this one, and the request is sent once more in it.
-                co_await reinitialize(impl, bearer_token_provider);
+                co_await reinitialize(impl, application_headers);
                 in_session = !state.session_id.empty();
-                response = co_await exchange(impl, *sent, bearer_token_provider);
+                response = co_await exchange(impl, *sent, application_headers);
             }
             impl->capture_session_id(response);
             impl->deliver_response(response, *sent, in_session);
@@ -894,7 +754,7 @@ struct HttpClientTransport::Impl {
     /// notifications/initialized. The initialize result goes to the reader too, which no longer
     /// waits for it and drops it.
     static Task<void> reinitialize(std::shared_ptr<Impl> impl,
-                                   std::function<std::string()> bearer_token_provider) {
+                                   detail::ApplicationHeaders application_headers) {
         auto& state = *impl->state;
         {
             std::scoped_lock lock(state.metadata_mutex);
@@ -904,7 +764,7 @@ struct HttpClientTransport::Impl {
         state.session_lost = true;
         const auto initialize = std::make_shared<const std::string>(state.initialize_request);
         impl->capture_initialize_request(*initialize);
-        const auto initialized = co_await exchange(impl, *initialize, bearer_token_provider);
+        const auto initialized = co_await exchange(impl, *initialize, application_headers);
         if (impl->changes_session_terms(initialized, *initialize)) {
             // The Client would go on with what the old session said of the server.
             state.initialize_request_key.reset();
@@ -924,26 +784,27 @@ struct HttpClientTransport::Impl {
         const auto notification = std::make_shared<const std::string>(mcp::detail::dump_json(
             {{"jsonrpc", "2.0"}, {"method", methods::g_NOTIFICATIONS_INITIALIZED}}));
         const bool in_session = !state.session_id.empty();
-        const auto accepted = co_await exchange(impl, *notification, bearer_token_provider);
+        const auto accepted = co_await exchange(impl, *notification, application_headers);
         impl->deliver_response(accepted, *notification, in_session);
         state.session_lost = false;
     }
 
-    static bool is_initialize(std::string_view message) {
-        const auto parsed = nlohmann::json::parse(message, nullptr, false);
-        return parsed.is_object() && parsed.contains("id") &&
-               parsed.value("method", "") == methods::g_INITIALIZE;
+    static bool is_initialize(const nlohmann::json& parsed) {
+        if (!parsed.is_object() || !parsed.contains("id")) {
+            return false;
+        }
+        const auto method = parsed.find("method");
+        return method != parsed.end() && method->is_string() &&
+               method->get_ref<const std::string&>() == methods::g_INITIALIZE;
     }
 
     /// A message of the legacy session as a call: a request, which waits for its response, or a
     /// notification or response of the client's, which waits for nothing.
-    static std::shared_ptr<ModernCall> legacy_call(std::string message,
-                                                   std::function<std::string()> bearer_token_provider) {
+    /// The caller sets its body and application headers.
+    static std::shared_ptr<ModernCall> legacy_call(const nlohmann::json& parsed) {
         auto call = std::make_shared<ModernCall>();
         call->legacy = true;
         call->expects_response = false;
-        call->bearer_token_provider = std::move(bearer_token_provider);
-        const auto parsed = nlohmann::json::parse(message, nullptr, false);
         if (parsed.is_object()) {
             const auto method = parsed.find("method");
             const auto id = parsed.find("id");
@@ -956,7 +817,6 @@ struct HttpClientTransport::Impl {
                 }
             }
         }
-        call->body = std::move(message);
         return call;
     }
 
@@ -964,13 +824,12 @@ struct HttpClientTransport::Impl {
     static Task<void> wait_for_operation(std::shared_ptr<Impl> impl) {
         auto& state = *impl->state;
         while (state.operation_active) {
-            try {
-                co_await state.operation_timer.async_wait(net::use_awaitable);
-            } catch (const boost::system::system_error& error) {
-                if (error.code() != net::error::operation_aborted) {
-                    throw detail::network_failure(error.code(), TransportError::Kind::eIo,
-                                                  "HttpClientTransport");
-                }
+            boost::system::error_code wait_error;
+            co_await state.operation_timer.async_wait(
+                net::redirect_error(net::use_awaitable, wait_error));
+            if (wait_error && wait_error != net::error::operation_aborted) {
+                throw detail::network_failure(wait_error, TransportError::Kind::eIo,
+                                              "HttpClientTransport");
             }
             if (state.closed.load(std::memory_order_acquire)) {
                 throw TransportError(TransportError::Kind::eClosed, "HttpClientTransport is closed");
@@ -981,7 +840,7 @@ struct HttpClientTransport::Impl {
     /// Starts a new session in place of the one the server forgot, unless another message already
     /// did.
     static Task<void> replace_session(std::shared_ptr<Impl> impl,
-                                      std::function<std::string()> bearer_token_provider) {
+                                      detail::ApplicationHeaders application_headers) {
         auto& state = *impl->state;
         co_await wait_for_operation(impl);
         if (!state.session_lost) {
@@ -990,7 +849,7 @@ struct HttpClientTransport::Impl {
         state.operation_timer.expires_at(std::chrono::steady_clock::time_point::max());
         state.operation_active = true;
         try {
-            co_await reinitialize(impl, bearer_token_provider);
+            co_await reinitialize(impl, application_headers);
         } catch (...) {
             impl->reset_connection();
             complete_operation(impl->state);
@@ -998,7 +857,7 @@ struct HttpClientTransport::Impl {
                 detail::as_transport_failure(std::current_exception(), "HttpClientTransport"));
         }
         complete_operation(impl->state);
-        start_listening(impl, std::move(bearer_token_provider));
+        start_listening(impl, std::move(application_headers));
     }
 
     /// Sends a message of the legacy session on its own exchange, and hands the reader what comes
@@ -1012,7 +871,7 @@ struct HttpClientTransport::Impl {
         for (int attempt = 0;; ++attempt) {
             co_await wait_for_operation(impl);
             if (shared.session_lost && may_replace) {
-                co_await replace_session(impl, call->bearer_token_provider);
+                co_await replace_session(impl, call->application_headers);
             }
             const auto session = std::make_shared<const std::string>(shared.session_id);
             call->in_session = !session->empty();
@@ -1061,7 +920,7 @@ struct HttpClientTransport::Impl {
                 impl->enqueue_message(std::move(*call->final_message));
             }
             if (call->method == methods::g_NOTIFICATIONS_INITIALIZED) {
-                start_listening(impl, call->bearer_token_provider);
+                start_listening(impl, call->application_headers);
             }
             co_return;
         }
@@ -1150,7 +1009,7 @@ struct HttpClientTransport::Impl {
 
     /// Opens the session's GET stream, once per session.
     static void start_listening(const std::shared_ptr<Impl>& impl,
-                                std::function<std::string()> bearer_token_provider) {
+                                detail::ApplicationHeaders application_headers) {
         auto& shared = *impl->state;
         if (shared.session_id.empty() || shared.listening_session == shared.session_id ||
             shared.closed.load(std::memory_order_acquire)) {
@@ -1159,7 +1018,7 @@ struct HttpClientTransport::Impl {
         shared.listening_session = shared.session_id;
         net::co_spawn(impl->strand,
                       listen(impl, std::make_shared<const std::string>(shared.session_id),
-                             std::move(bearer_token_provider)),
+                             std::move(application_headers)),
                       net::detached);
     }
 
@@ -1167,7 +1026,7 @@ struct HttpClientTransport::Impl {
     /// and opens it again from its last event after it ends, while the session lasts. A server
     /// that offers no such stream, answering 405, is not asked again in this session.
     static Task<void> listen(std::shared_ptr<Impl> impl, std::shared_ptr<const std::string> session,
-                             std::function<std::string()> bearer_token_provider) {
+                             detail::ApplicationHeaders application_headers) {
         auto& shared = *impl->state;
         auto last_event_id = std::make_shared<std::string>();
         std::chrono::milliseconds delay =
@@ -1181,7 +1040,7 @@ struct HttpClientTransport::Impl {
             call->legacy = true;
             call->get = true;
             call->expects_response = false;
-            call->bearer_token_provider = bearer_token_provider;
+            call->application_headers = application_headers;
             call->last_event_id = *last_event_id;
             call->serial = ++shared.next_modern_serial;
             shared.modern_calls.emplace(call->serial, call);
@@ -1221,7 +1080,7 @@ struct HttpClientTransport::Impl {
 
     /// Sends @p body in one POST of the current session and reads the response.
     static Task<StringResponse> exchange(std::shared_ptr<Impl> impl, std::string body,
-                                         std::function<std::string()> bearer_token_provider) {
+                                         detail::ApplicationHeaders application_headers) {
         auto& state = *impl->state;
         std::optional<detail::SocketDeadline> deadline;
         try {
@@ -1238,12 +1097,7 @@ struct HttpClientTransport::Impl {
             request.set(http::field::content_type, "application/json");
             request.set(http::field::accept, "application/json, text/event-stream");
             request.set("MCP-Protocol-Version", state.protocol_version);
-            if (bearer_token_provider) {
-                const auto token = bearer_token_provider();
-                if (!token.empty()) {
-                    request.set(http::field::authorization, "Bearer " + token);
-                }
-            }
+            application_headers.apply(request);
             if (!state.session_id.empty()) {
                 request.set("MCP-Session-Id", state.session_id);
             }
@@ -1274,13 +1128,25 @@ struct HttpClientTransport::Impl {
             }
 
             beast::flat_buffer response_buffer;
-            StringResponse response;
+            response_buffer.reserve(mcp::detail::constants::http_client::g_READ_CHUNK_BYTES);
+            // The parser counts the decoded body, so a chunked one is limited too.
+            http::response_parser<http::string_body> parser;
+            parser.body_limit(
+                static_cast<std::uint64_t>(impl->max_message_bytes.load(std::memory_order_relaxed)));
             try {
-                co_await http::async_read(stream, response_buffer, response, net::use_awaitable);
+                // Boost 1.74 skips body_limit() for a Content-Length that the eager parse of
+                // async_read() reads, so the header is read on its own first.
+                co_await http::async_read_header(stream, response_buffer, parser, net::use_awaitable);
+                co_await http::async_read(stream, response_buffer, parser, net::use_awaitable);
             } catch (const boost::system::system_error& error) {
                 impl->throw_if_tls_failure(stream, error.code());
+                if (error.code() == http::error::body_limit) {
+                    throw TransportError(TransportError::Kind::eProtocol,
+                                         "The server's response is too large");
+                }
                 throw;
             }
+            StringResponse response = parser.release();
             deadline.reset();
             if (!response.keep_alive()) {
                 // The server closes the connection after this response (RFC 9112 section 9.6), so
@@ -1305,9 +1171,9 @@ struct HttpClientTransport::Impl {
     }
 
     void warn(const std::string& text) const {
-        std::function<void(const std::string&)> handler;
+        WarningHandler handler;
         {
-            std::scoped_lock lock(provider_mutex);
+            std::scoped_lock lock(warning_mutex);
             handler = warning_handler;
         }
         if (handler) {
@@ -1319,14 +1185,14 @@ struct HttpClientTransport::Impl {
         }
     }
 
-    /// Decides how @p message is sent. A request whose `_meta` names a protocol version is built
-    /// into the call that is returned. A notification travels as one as well once a 2026-07-28
-    /// request has been answered, except notifications/cancelled, which ends the response stream
-    /// of the request it names instead (@p handled is then set).
-    std::shared_ptr<ModernCall> route_modern(const std::string& message,
-                                             const std::function<std::string()>& bearer_provider,
+    /// Decides how the message @p parsed is sent. A request whose `_meta` names a protocol version
+    /// is built into the call that is returned, which takes @p parsed and leaves its body to the
+    /// caller. A notification travels as one as well once a 2026-07-28 request has been answered,
+    /// except notifications/cancelled, which ends the response stream of the request it names
+    /// instead (@p handled is then set).
+    std::shared_ptr<ModernCall> route_modern(nlohmann::json& parsed,
+                                             const detail::ApplicationHeaders& application_headers,
                                              bool& handled) {
-        auto parsed = nlohmann::json::parse(message, nullptr, false);
         if (!parsed.is_object()) {
             return nullptr;
         }
@@ -1340,7 +1206,7 @@ struct HttpClientTransport::Impl {
 
         auto call = std::make_shared<ModernCall>();
         call->method = method;
-        call->bearer_token_provider = bearer_provider;
+        call->application_headers = application_headers;
         if (is_request) {
             if (!detail::is_modern_request(parsed, method)) {
                 return nullptr;
@@ -1375,7 +1241,6 @@ struct HttpClientTransport::Impl {
             call->version = state->modern_version;
             call->expects_response = false;
         }
-        call->body = message;
         call->message = std::move(parsed);
         return call;
     }
@@ -1582,7 +1447,8 @@ struct HttpClientTransport::Impl {
         auto& shared = *impl->state;
         call->stream.reset();
         call->final_message.reset();
-        call->decoder = SseDecoder(call->last_event_id);
+        call->max_message_bytes = impl->max_message_bytes.load(std::memory_order_relaxed);
+        call->decoder = SseDecoder(call->max_message_bytes, call->last_event_id);
         call->content_type.clear();
         call->challenge.clear();
         call->response_body.clear();
@@ -1624,12 +1490,7 @@ struct HttpClientTransport::Impl {
             request.set(http::field::content_type, "application/json");
             request.set(http::field::accept, "application/json, text/event-stream");
         }
-        if (call->bearer_token_provider) {
-            const auto token = call->bearer_token_provider();
-            if (!token.empty()) {
-                request.set(http::field::authorization, "Bearer " + token);
-            }
-        }
+        call->application_headers.apply(request);
         if (call->legacy) {
             request.set("MCP-Protocol-Version", shared.protocol_version);
             if (!shared.session_id.empty()) {
@@ -1661,6 +1522,7 @@ struct HttpClientTransport::Impl {
         }
 
         call->buffer.clear();
+        call->buffer.reserve(mcp::detail::constants::http_client::g_READ_CHUNK_BYTES);
         call->parser = std::make_unique<http::response_parser<http::buffer_body>>();
         // No limit: an event stream is as long as the request runs. Not boost::none, which Boost
         // 1.74 compares as smaller than any Content-Length and so refuses every sized body.
@@ -1694,7 +1556,8 @@ struct HttpClientTransport::Impl {
         auto& body = call->response_body;
         const bool event_stream = call->event_stream;
         const unsigned int status = call->status;
-        std::array<char, mcp::detail::constants::http_client::g_READ_CHUNK_BYTES> chunk{};
+        // Not zeroed: the parser writes each part before it is read.
+        std::array<char, mcp::detail::constants::http_client::g_READ_CHUNK_BYTES> chunk;
         while (!parser.is_done() && !(event_stream && call->final_message)) {
             parser.get().body().data = chunk.data();
             parser.get().body().size = chunk.size();
@@ -1716,11 +1579,11 @@ struct HttpClientTransport::Impl {
                     impl->accept_stream_message(*call, std::move(text));
                 }
             } else {
-                body.append(piece);
-                if (body.size() > mcp::detail::constants::http_client::g_MAX_MODERN_MESSAGE_BYTES) {
+                if (body.size() + piece.size() > call->max_message_bytes) {
                     throw TransportError(TransportError::Kind::eProtocol,
                                          "The server's response is too large");
                 }
+                body.append(piece);
             }
         }
 
@@ -1764,6 +1627,11 @@ struct HttpClientTransport::Impl {
         if (!call.final_message) {
             return false;
         }
+        // The specification answers a header mismatch with 400, so a successful answer is not
+        // parsed for one.
+        if (call.status != static_cast<unsigned int>(http::status::bad_request)) {
+            return false;
+        }
         const auto code = detail::response_error_code(*call.final_message);
         return code && *code == mcp::constants::jsonrpc::g_HEADER_MISMATCH;
     }
@@ -1779,7 +1647,7 @@ struct HttpClientTransport::Impl {
             refresh->version = origin->version;
             refresh->owner_key = origin->id_key;
             refresh->forward = false;
-            refresh->bearer_token_provider = origin->bearer_token_provider;
+            refresh->application_headers = origin->application_headers;
             refresh->id = "mcp-tools-refresh-" + std::to_string(page);
             nlohmann::json params = nlohmann::json::object();
             const auto& origin_params = origin->message.at("params");
@@ -1832,7 +1700,7 @@ struct HttpClientTransport::Impl {
         if (keep) {
             shared.keep_connection(std::move(call.stream), call.plan);
         } else if (call.stream) {
-            // Nothing runs on the connection any more, so a TLS one says goodbye.
+            // Nothing runs on the connection any more, so a TLS one sends its close_notify.
             detail::close_connection(*call.stream);
         }
         call.stream.reset();
@@ -1873,8 +1741,8 @@ struct HttpClientTransport::Impl {
     }
 
     /// Reads an event stream to its end after the request that opened it has been sent. Whatever
-    /// goes wrong is reported to the reader as a JSON-RPC error for the request, because nobody is
-    /// waiting on the write any more.
+    /// goes wrong is reported to the reader as a JSON-RPC error for the request, because no caller is
+    /// left waiting on the write to receive an exception.
     static Task<void> stream_to_end(std::shared_ptr<Impl> impl, std::shared_ptr<ModernCall> call) {
         auto& shared = *impl->state;
         std::exception_ptr failure;
@@ -1976,6 +1844,9 @@ struct HttpClientTransport::Impl {
 
     net::strand<net::any_io_executor> strand;
     std::shared_ptr<SharedState> state;
+    /// The most bytes of one message a read accepts; zero accepts only empty bodies.
+    std::atomic<std::size_t> max_message_bytes{
+        mcp::detail::constants::http_client::g_DEFAULT_MAX_MESSAGE_BYTES};
     /// Zero means no limit.
     std::atomic<std::chrono::milliseconds::rep> response_timeout_ms{
         mcp::detail::constants::http_client::g_DEFAULT_RESPONSE_TIMEOUT.count()};
@@ -1993,13 +1864,12 @@ struct HttpClientTransport::Impl {
     std::shared_ptr<const TlsClientContext> tls_context;
     ProxyOptions proxy;
     std::shared_ptr<const detail::ConnectPlan> plan;
-    mutable std::mutex provider_mutex;
-    /// Guarded by provider_mutex: written by set_bearer_token_provider(), read once per request in
-    /// pin_bearer_token_provider().
-    std::function<std::string()> bearer_token_provider;
-    /// Guarded by provider_mutex.
-    std::function<void(const std::string&)> warning_handler;
-    /// Set once the warning about bearer tokens over plain http:// has been given.
+    /// Read once per request in pin_application_headers().
+    detail::ApplicationHeaderSettings header_settings;
+    mutable std::mutex warning_mutex;
+    /// Guarded by warning_mutex.
+    WarningHandler warning_handler;
+    /// Set once the warning about Authorization over plain http:// has been given.
     mutable std::atomic<bool> plain_bearer_warned{false};
 };
 
@@ -2032,6 +1902,18 @@ void HttpClientTransport::set_response_timeout(std::chrono::milliseconds timeout
                                      std::memory_order_relaxed);
 }
 
+void HttpClientTransport::set_max_message_bytes(std::size_t bytes) {
+    impl_->max_message_bytes.store(bytes, std::memory_order_relaxed);
+}
+
+void HttpClientTransport::set_max_idle_connections(std::size_t count) {
+    auto state = impl_->state;
+    net::post(impl_->strand, [state, count] {
+        state->max_idle_connections = count;
+        state->close_idle_connections_over(count);
+    });
+}
+
 void HttpClientTransport::set_reinitialize_on_expired_session(bool enabled) {
     auto state = impl_->state;
     net::post(impl_->strand, [state, enabled] { state->reinitialize_on_expired_session = enabled; });
@@ -2040,13 +1922,16 @@ void HttpClientTransport::set_reinitialize_on_expired_session(bool enabled) {
 /// Safe to call at any time, including mid-flight: a request already started keeps the provider it
 /// pinned, and the next one picks up the new value.
 
-void HttpClientTransport::set_bearer_token_provider(std::function<std::string()> provider) {
-    std::scoped_lock lock(impl_->provider_mutex);
-    impl_->bearer_token_provider = std::move(provider);
+void HttpClientTransport::set_bearer_token_provider(BearerTokenProvider provider) {
+    impl_->header_settings.set_bearer_token_provider(std::move(provider));
 }
 
-void HttpClientTransport::set_warning_handler(std::function<void(const std::string&)> handler) {
-    std::scoped_lock lock(impl_->provider_mutex);
+void HttpClientTransport::set_custom_headers(std::map<std::string, std::string> headers) {
+    impl_->header_settings.set_custom_headers(std::move(headers));
+}
+
+void HttpClientTransport::set_warning_handler(WarningHandler handler) {
+    std::scoped_lock lock(impl_->warning_mutex);
     impl_->warning_handler = std::move(handler);
 }
 
@@ -2092,9 +1977,9 @@ Task<void> HttpClientTransport::write_message(std::string_view message) {
     auto impl = impl_;
     // Pinned here, on the caller's thread, before the coroutine is created: this call is where the
     // request starts, so this is the value it means. Nothing on the strand reads the member later.
-    auto bearer_token_provider = impl->pin_bearer_token_provider();
+    auto application_headers = impl->pin_application_headers();
     return net::co_spawn(impl->strand,
-                         Impl::run_write(impl, std::string(message), std::move(bearer_token_provider)),
+                         Impl::run_write(impl, std::string(message), std::move(application_headers)),
                          net::use_awaitable);
 }
 
@@ -2110,7 +1995,7 @@ void HttpClientTransport::close() {
         .path = impl_->path,
         .authority = impl_->authority,
         .plan = impl_->current_plan(),
-        .bearer_token_provider = impl_->pin_bearer_token_provider(),
+        .application_headers = impl_->pin_application_headers(),
     });
     net::co_spawn(
         impl_->strand,
@@ -2130,12 +2015,11 @@ void HttpClientTransport::close() {
                     shared_state->stream->socket().close(ignored);
                 }
                 while (shared_state->operation_active) {
-                    try {
-                        co_await shared_state->operation_timer.async_wait(net::use_awaitable);
-                    } catch (const boost::system::system_error& error) {
-                        if (error.code() != net::error::operation_aborted) {
-                            co_return;
-                        }
+                    boost::system::error_code wait_error;
+                    co_await shared_state->operation_timer.async_wait(
+                        net::redirect_error(net::use_awaitable, wait_error));
+                    if (wait_error && wait_error != net::error::operation_aborted) {
+                        co_return;
                     }
                 }
                 // A write that had already finished keeps its stream, now with a closed socket.
@@ -2169,12 +2053,7 @@ void HttpClientTransport::close() {
                     Impl::set_routing_headers(delete_request, stream_plan, close_target->authority);
                     delete_request.set("MCP-Session-Id", *active_session_id);
                     delete_request.set("MCP-Protocol-Version", *active_protocol_version);
-                    if (close_target->bearer_token_provider) {
-                        const auto token = close_target->bearer_token_provider();
-                        if (!token.empty()) {
-                            delete_request.set(http::field::authorization, "Bearer " + token);
-                        }
-                    }
+                    close_target->application_headers.apply(delete_request);
 
                     const detail::SocketDeadline deadline(
                         shared_state->stream->get_executor(), shared_state->stream->socket(),

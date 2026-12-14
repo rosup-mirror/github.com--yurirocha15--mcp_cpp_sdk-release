@@ -35,6 +35,9 @@ jobs:
       native_package: ${{ steps.classify.outputs.native_package }}
       homebrew_package: ${{ steps.classify.outputs.homebrew_package }}
       windows_package: ${{ steps.classify.outputs.windows_package }}
+      conformance: ${{ steps.classify.outputs.conformance }}
+      conformance_guards: ${{ steps.classify.outputs.conformance_guards }}
+      docs: ${{ steps.classify.outputs.docs }}
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,6 +105,29 @@ jobs:
         --checks='-*,readability-identifier-naming'
         --warnings-as-errors='readability-identifier-naming'
         --header-filter="^$PWD/examples/.*"
+
+  format:
+    # Runs the hooks of .pre-commit-config.yaml over every tracked file, as
+    # `pre-commit run --all-files` does locally: clang-format, cmake-format, trailing whitespace,
+    # line endings and the YAML and JSON syntax checks. Every file is an input, so it always runs.
+    name: pre-commit
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+
+    - name: Install pre-commit
+      run: python3 -m pip install pre-commit==4.7.0
+
+    - name: Run the hooks over every file
+      run: pre-commit run --all-files --show-diff-on-failure
 
   readme:
     # Compiles the README's C++ when only the README changes, with the compiler and flags of the
@@ -193,7 +219,7 @@ jobs:
       run: python scripts/init.py
 
     - name: Setup ccache
-      uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
       with:
         key: ${{ matrix.os }}-cxx${{ matrix.cppstd }}-${{ matrix.linkage }}-ccache-${{ github.ref }}
         save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -300,7 +326,7 @@ jobs:
       run: python -m pip install gcovr==8.8
 
     - name: Setup ccache
-      uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
       with:
         key: ubuntu-24.04-sanitize-${{ matrix.compiler }}-ccache-${{ github.ref }}
         save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -330,6 +356,8 @@ jobs:
       with:
         files: build/sanitize/coverage.xml
         disable_search: true
+        # The report is gcovr's; without noop the uploader also runs gcov over the whole build.
+        plugins: noop
         # Pull requests from forks get no OIDC token; Codecov takes their upload without one.
         use_oidc: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
         fail_ci_if_error: true
@@ -384,7 +412,7 @@ jobs:
       run: python scripts/init.py
 
     - name: Setup ccache
-      uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
       with:
         key: ubuntu-24.04-tsan-${{ matrix.compiler }}-ccache-${{ github.ref }}
         save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -449,7 +477,7 @@ jobs:
       run: python scripts/init.py
 
     - name: Setup ccache
-      uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
       with:
         key: ubuntu-24.04-msan-ccache-${{ github.ref }}
         save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -682,7 +710,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: macos-15-intel, bottle_tag: sequoia}
           - {runner: macos-15, bottle_tag: arm64_sequoia}
           - {runner: ubuntu-24.04, bottle_tag: x86_64_linux}
           - {runner: ubuntu-24.04-arm, bottle_tag: arm64_linux}
@@ -790,6 +817,31 @@ jobs:
           -ExpectedVCToolsVersion $env:WINDOWS_RELEASE_VCTOOLS_VERSION `
           -ExpectedMscVer ([int]$env:WINDOWS_RELEASE_MSC_VER)
 
+  conformance:
+    # The pinned conformance suites (conformance.yml), called here so that a failure fails the CI
+    # result. The alpha runner reports from a workflow of its own, which nothing here calls.
+    name: Conformance
+    needs: changes
+    if: needs.changes.outputs.conformance == 'true'
+    uses: ./.github/workflows/conformance.yml
+
+  conformance-guards:
+    # The repository guard scripts (conformance-guards.yml), called here for the same reason.
+    name: Conformance guardrails
+    needs: changes
+    if: needs.changes.outputs.conformance_guards == 'true'
+    uses: ./.github/workflows/conformance-guards.yml
+
+  docs:
+    # The documentation build and the feature matrix check (docs-build.yml), called here so that a
+    # failure fails the CI result. docs.yml builds the same pages again and deploys them from main.
+    name: Documentation
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    uses: ./.github/workflows/docs-build.yml
+    with:
+      publish: false
+
   result:
     # The one check main requires. A job skipped because nothing it reads changed passes; a failed
     # or cancelled job fails this one.
@@ -798,6 +850,7 @@ jobs:
     needs:
       - changes
       - lint
+      - format
       - readme
       - build
       - sanitize
@@ -811,6 +864,9 @@ jobs:
       - package
       - homebrew-package
       - windows-package
+      - conformance
+      - conformance-guards
+      - docs
     runs-on: ubuntu-slim
     permissions: {}
 

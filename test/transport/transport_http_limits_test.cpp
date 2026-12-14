@@ -1136,12 +1136,13 @@ TEST_F(SessionLimitsTest, ReadTimeoutTooLongForTheClockSetsNoDeadline) {
 // serving others.
 TEST_F(SessionLimitsTest, TokenCheckPastTheReadDeadlineEndsOnlyThatConnection) {
     manager_.set_connection_limits({0, std::chrono::milliseconds(200), 4096, 1U << 30});
-    manager_.set_async_bearer_token_validator([](std::string token) -> mcp::Task<mcp::TokenValidation> {
-        if (token == "slow") {
-            co_await pause(std::chrono::milliseconds(400));
-        }
-        co_return mcp::TokenValidation(true, "someone");
-    });
+    manager_.set_async_bearer_token_validator(
+        [](std::string_view token) -> mcp::Task<mcp::TokenValidation> {
+            if (token == "slow") {
+                co_await pause(std::chrono::milliseconds(400));
+            }
+            co_return mcp::TokenValidation(true, "someone");
+        });
     std::string late;
     Reply initialized;
     run([&]() -> mcp::Task<void> {
@@ -1173,7 +1174,7 @@ TEST_F(SessionLimitsTest, SessionLimitMustAllowASession) {
 
 TEST(EventStoreLimits, OldestEventsGoPastTheByteLimit) {
     mcp::EventStore store;
-    const std::string event(event_store::g_MAX_BYTES / 2, 'x');
+    const std::string event(event_store::g_DEFAULT_MAX_BYTES / 2, 'x');
     const auto first = store.append(event);
     const auto second = store.append(event);
     EXPECT_EQ(store.events_after(first)->size(), 1u);
@@ -1181,7 +1182,7 @@ TEST(EventStoreLimits, OldestEventsGoPastTheByteLimit) {
     EXPECT_FALSE(store.events_after(first).has_value());
     EXPECT_EQ(store.events_after(second)->size(), 1u);
     // The newest is kept whatever its size.
-    const auto last = store.append(std::string(event_store::g_MAX_BYTES * 2, 'y'));
+    const auto last = store.append(std::string(event_store::g_DEFAULT_MAX_BYTES * 2, 'y'));
     EXPECT_FALSE(store.events_after(third).has_value());
     EXPECT_TRUE(store.events_after(last).has_value());
 }

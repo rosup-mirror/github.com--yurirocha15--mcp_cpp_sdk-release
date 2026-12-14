@@ -10,16 +10,17 @@
 #include "mcp/detail/async/spawn_awaitable.hpp"
 #include "mcp/detail/async/strand_executor.hpp"
 #include "mcp/detail/constants.hpp"
+#include "mcp/detail/deprecation_reporter.hpp"
 #include "mcp/detail/json/peer_json.hpp"
 #include "mcp/detail/net/param_headers.hpp"
 #include "mcp/detail/protocol/middleware_rejection.hpp"
 #include "mcp/detail/protocol/modern_methods.hpp"
 #include "mcp/detail/protocol/notification_budget.hpp"
 #include "mcp/detail/protocol/request_meta.hpp"
+#include "mcp/detail/server/elicitation_records.hpp"
 #include "mcp/detail/server/run_control.hpp"
 #include "mcp/detail/text/diagnostic_text.hpp"
 #include "mcp/detail/text/encoding.hpp"
-#include "mcp/detail/transport/session_pipe.hpp"
 #include "mrtr.hpp"
 #include "task_run.hpp"
 
@@ -35,7 +36,7 @@
 #include "mcp/detail/async/serialized_transport_writer.hpp"
 #include "mcp/detail/text/secure_random.hpp"
 
-// GCC 11 SSO Coroutine Safety — see docs/contributing.rst "Known Issues" for full details.
+// GCC 11 SSO Coroutine Safety - see docs/contributing.rst "Known Issues" for full details.
 // Do NOT store std::string in a coroutine frame across co_await (GCC bugs #107288/#100611).
 // Patterns used here:
 //   [int64-id]           Keep request IDs as int64_t across suspensions; rebuild string after.
@@ -51,6 +52,7 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -844,13 +846,16 @@ struct Server::PendingRequest {
 };
 
 struct Server::Session {
+    Session(std::shared_ptr<ITransport> session_transport, boost::asio::any_io_executor session_strand)
+        : transport(std::move(session_transport)),
+          strand(std::move(session_strand)),
+          writer(transport, strand) {}
+
     std::shared_ptr<ITransport> transport;
     MemoryTransport* memory_transport = nullptr;
-    /// The transport, when a StreamableHttpSessionManager hands this session its messages as JSON.
-    detail::SessionPipe* session_pipe = nullptr;
     const HttpServerTransport* http_transport = nullptr;
-    std::unique_ptr<boost::asio::any_io_executor> strand;
-    std::shared_ptr<detail::SerializedTransportWriter> writer;
+    boost::asio::any_io_executor strand;
+    detail::SerializedTransportWriter writer;
     std::map<std::string, PendingRequest> pending_requests;
     std::map<std::string, std::shared_ptr<std::atomic<bool>>> in_flight;
     /// Subscribed URI to the session_epoch() it was made in. A subscription from a session the
@@ -858,6 +863,7 @@ struct Server::Session {
     std::map<std::string, std::uint64_t> subscriptions;
     /// Bytes of the URIs in `subscriptions`.
     std::size_t subscription_bytes{0};
+    /// Made by the first wait for the session's dispatches to drain. Used on the strand only.
     std::shared_ptr<boost::asio::steady_timer> drain_timer;
     std::atomic_size_t active_dispatches{0};
     /// The size of the messages being dispatched, on transports that hand over text.
@@ -1006,6 +1012,8 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
         std::set<std::string> resource_uris;
         /// The tasks whose notifications/tasks the stream carries.
         std::set<std::string> task_ids;
+        /// Identifies the stream among the registry's streams in a ListenEvent.
+        std::uint64_t stream{0};
         MessageSender sink;
         boost::asio::strand<boost::asio::any_io_executor> strand;
         boost::asio::steady_timer timer;
@@ -1103,6 +1111,66 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
     /// session sends it.
     mutable std::mutex client_capabilities_mutex;
     nlohmann::json client_capabilities = nlohmann::json::object();
+    /// The protocol version the session's initialize request negotiated, guarded by
+    /// client_capabilities_mutex. Empty before an initialize, so a server answering 2026-07-28
+    /// requests, which have none, keeps it empty.
+    std::string negotiated_version;
+    /// What client_capabilities declares, and the key of the session it began; guarded by
+    /// client_capabilities_mutex. Null and 0 before an initialize.
+    std::shared_ptr<const ClientCapabilities> declared_client_capabilities;
+    std::uint64_t session_key = 0;
+    [[nodiscard]] std::string negotiated_protocol_version() const {
+        std::scoped_lock lock(client_capabilities_mutex);
+        return negotiated_version;
+    }
+    /// Whether an initialize negotiated @p version or a later one. Versions are dates, so they
+    /// compare as text.
+    [[nodiscard]] bool negotiated_at_least(std::string_view version) const {
+        std::scoped_lock lock(client_capabilities_mutex);
+        return !negotiated_version.empty() && std::string_view{negotiated_version} >= version;
+    }
+    [[nodiscard]] bool began_with_initialize() const {
+        std::scoped_lock lock(client_capabilities_mutex);
+        return !negotiated_version.empty();
+    }
+    [[nodiscard]] bool client_declares_url_elicitation() const {
+        std::scoped_lock lock(client_capabilities_mutex);
+        const auto elicitation = client_capabilities.find("elicitation");
+        return elicitation != client_capabilities.end() && elicitation->is_object() &&
+               elicitation->contains("url");
+    }
+
+    /// The session a URL-mode elicitation was sent in: a session of this server, and the
+    /// session_epoch() of its transport, so a later session on the same transport is another one.
+    struct ElicitationTarget {
+        std::weak_ptr<Impl> server;
+        std::weak_ptr<Session> session;
+        std::uint64_t epoch{0};
+
+        [[nodiscard]] bool same_session(const ElicitationTarget& other) const {
+            return !session.owner_before(other.session) && !other.session.owner_before(session) &&
+                   epoch == other.epoch;
+        }
+        [[nodiscard]] bool alive() const {
+            const auto locked = session.lock();
+            return locked != nullptr && session_epoch(*locked) == epoch;
+        }
+    };
+    using ElicitationRecords = detail::ElicitationRecords<ElicitationTarget>;
+
+    /// Whether a request whose handler throws UrlElicitationRequired is answered with
+    /// g_URL_ELICITATION_REQUIRED: a legacy request in a session of 2025-11-25 or later. A
+    /// 2026-07-28 request never is, whatever an initialize of the session negotiated.
+    [[nodiscard]] bool emits_url_elicitation_error(bool modern_request) const {
+        return !modern_request &&
+               negotiated_at_least(mcp::constants::protocol::g_PROTOCOL_VERSION_2025_11_25);
+    }
+    /// The `data` of the g_URL_ELICITATION_REQUIRED error for @p required; records its
+    /// elicitations for @p session at @p epoch, unless that session has ended.
+    /// @throws std::invalid_argument If another session has an elicitation with one of the ids.
+    nlohmann::json url_elicitation_error_data(const UrlElicitationRequired& required,
+                                              const std::shared_ptr<Session>& session,
+                                              std::uint64_t epoch);
     std::size_t& page_size = registry->page_size;
     std::atomic_size_t& max_in_flight_requests = registry->max_in_flight_requests;
     std::atomic_size_t& max_in_flight_bytes = registry->max_in_flight_bytes;
@@ -1148,8 +1216,10 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
             }
             // The session's end waits on its strand for its work to drain.
             try {
-                boost::asio::post(*session->strand, [owner = session] {
-                    owner->drain_timer->expires_at(std::chrono::steady_clock::now());
+                boost::asio::post(session->strand, [owner = session] {
+                    if (owner->drain_timer) {
+                        owner->drain_timer->expires_at(std::chrono::steady_clock::now());
+                    }
                 });
             } catch (...) {
                 // Queueing allocates, and a destructor must not throw.
@@ -1161,7 +1231,7 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
     std::atomic<std::chrono::milliseconds::rep>& reverse_request_timeout_ms =
         registry->reverse_request_timeout_ms;
 
-    CompletionHandler& completion_handler = registry->completion_handler;
+    CompletionProvider& completion_handler = registry->completion_handler;
 
     /// A registered tool as tools/list describes it. The tool's own schemas are unset: they are
     /// listed from their compiled form, which servers that register the same schema share.
@@ -1240,6 +1310,7 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
     std::vector<Middleware>& middlewares = registry->middlewares;
     SubscriptionHandler& subscribe_handler = registry->subscribe_handler;
     SubscriptionHandler& unsubscribe_handler = registry->unsubscribe_handler;
+    ListenHandler& listen_handler = registry->listen_handler;
 
     mutable std::mutex listeners_mutex;
     std::vector<std::shared_ptr<Listener>> listeners;  // guarded by listeners_mutex
@@ -1261,6 +1332,15 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
         /// identity cannot be serialized.
         std::string server_info_meta_text;  // written once, under server_info_meta_once
         std::once_flag server_info_meta_once;
+        /// Reports each deprecated feature the servers sharing this registry use, once for all of
+        /// them.
+        std::shared_ptr<detail::DeprecationReporter> deprecations =
+            std::make_shared<detail::DeprecationReporter>();
+        /// The URL-mode elicitations the sessions sharing this registry sent, until each one
+        /// completes; see Server::notify_elicitation_complete().
+        ElicitationRecords elicitations{mcp::detail::constants::elicitation::g_MAX_RECORDS,
+                                        mcp::detail::constants::elicitation::g_MAX_RECORDS_PER_SESSION,
+                                        mcp::detail::constants::elicitation::g_RECORD_TTL};
         std::size_t page_size{0};
         std::atomic_size_t max_in_flight_requests{
             mcp::detail::constants::server::g_DEFAULT_MAX_IN_FLIGHT_REQUESTS};
@@ -1268,7 +1348,7 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
             mcp::detail::constants::server::g_DEFAULT_MAX_IN_FLIGHT_BYTES};
         std::atomic<std::chrono::milliseconds::rep> reverse_request_timeout_ms{
             mcp::detail::constants::server::g_DEFAULT_REVERSE_REQUEST_TIMEOUT.count()};
-        CompletionHandler completion_handler;
+        CompletionProvider completion_handler;
         std::vector<ListedTool> tools;
         /// The tools as JSON text, comma-separated, in registration order: what a tools/list that
         /// lists them all sends, without building the tools again. Built by the first such list
@@ -1312,6 +1392,12 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
         std::vector<Middleware> middlewares;
         SubscriptionHandler subscribe_handler;
         SubscriptionHandler unsubscribe_handler;
+        ListenHandler listen_handler;
+        /// Called for each notifications/roots/list_changed of a session (on_roots_list_changed).
+        std::function<void(std::string_view)> roots_list_changed_handler;
+        SessionEndHandler session_end_handler;
+        /// The last number a listen stream of the registry's servers was given.
+        std::atomic<std::uint64_t> listen_streams{0};
         /// The servers that share this registry, so that a notification about it reaches the
         /// sessions of all of them.
         std::mutex members_mutex;
@@ -1347,12 +1433,35 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
     // alive; Server is only the handle the application owns.
     [[nodiscard]] std::shared_ptr<Session> session_snapshot() const;
 
+    /// Reports the end of the session the last initialize began through on_session_end(). The key
+    /// is taken, so each session is reported once whichever end reaches here first.
+    void report_session_end() noexcept {
+        std::uint64_t ended = 0;
+        {
+            std::scoped_lock lock(client_capabilities_mutex);
+            ended = std::exchange(session_key, 0);
+        }
+        if (ended == 0 || !registry->session_end_handler) {
+            return;
+        }
+        try {
+            registry->session_end_handler(ended);
+        } catch (...) {
+            // Called from a destructor, which must not throw.
+        }
+    }
     /// Whether the client's initialize request declared `sampling.context`.
     [[nodiscard]] bool client_declares_sampling_context() const {
         std::scoped_lock lock(client_capabilities_mutex);
         const auto sampling = client_capabilities.find("sampling");
         return sampling != client_capabilities.end() && sampling->is_object() &&
                sampling->contains("context");
+    }
+    /// What the client's initialize request did not declare that this session needs to send it
+    /// @p request, a `{"method", "params"}` input request; empty when it declared it all.
+    [[nodiscard]] nlohmann::json missing_session_capabilities(const nlohmann::json& request) const {
+        std::scoped_lock lock(client_capabilities_mutex);
+        return detail::missing_client_capabilities(client_capabilities, request);
     }
     /// Whether the session's transport has ended a session since the current one was initialized.
     [[nodiscard]] bool transport_started_new_session() const;
@@ -1365,17 +1474,39 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
     static Task<void> wait_for_dispatches(Session& session);
     static Task<void> run(std::shared_ptr<Impl> impl, std::shared_ptr<ITransport> transport,
                           boost::asio::any_io_executor executor);
-    /// Serves @p session until its transport ends: registers it, reads it, then ends it.
+    /// Builds a session of @p impl on @p transport, served on a strand of @p executor, and
+    /// registers it.
+    /// @throws std::runtime_error When a session is registered already.
+    static std::shared_ptr<Session> open_session(const std::shared_ptr<Impl>& impl,
+                                                 std::shared_ptr<ITransport> transport,
+                                                 const boost::asio::any_io_executor& executor);
+    /// Reads @p session until its transport ends, then ends it.
     Task<void> run_session(std::shared_ptr<Session> session);
     /// The read loop of @p session: reads each message and starts its dispatch, until the
     /// transport closes.
     Task<void> read_session(std::shared_ptr<Session> session);
+    /// Takes a message that detail::PushedSession hands @p session, on its strand, as the read loop
+    /// takes one it read. Dropped once the session is ending.
+    void accept_message(const std::shared_ptr<Session>& session, nlohmann::json json_msg,
+                        std::shared_ptr<const std::string> principal);
+    /// Dispatches @p json_msg, of @p message_bytes, in the background for @p principal.
+    void start_dispatch(const std::shared_ptr<Session>& session, nlohmann::json json_msg,
+                        std::shared_ptr<const std::string> principal, std::size_t message_bytes);
+    /// Ends @p session, which detail::PushedSession served. The frame owns @p server, the handle
+    /// of this implementation, so that it is destroyed once the end is over, or with the frame
+    /// when the event loop is destroyed first.
+    static Task<void> end_pushed_session(std::shared_ptr<Impl> impl, std::shared_ptr<Session> session,
+                                         std::unique_ptr<Server> server);
     /// A message read while @p session is at its limit: a request is refused, and anything else,
-    /// such as an answer to the server's own request, is dispatched in place.
-    Task<void> handle_past_limit(Session& session, nlohmann::json json_msg);
+    /// such as an answer to the server's own request, is dispatched in place for @p principal, the
+    /// sender the transport named.
+    Task<void> handle_past_limit(Session& session, nlohmann::json json_msg,
+                                 std::shared_ptr<const std::string> principal);
     /// Ends @p session once its read loop has: stops its work, closes its transport and waits for
     /// its dispatches.
     Task<void> end_session(std::shared_ptr<Session> session);
+    /// Unregisters a session when it is destroyed, unless its end did first.
+    class SessionRegistration;
     /// Whether a message of @p message_bytes must not start another dispatch in the background.
     bool session_is_full(const Session& session, std::size_t message_bytes) const;
     /// Writes @p answer, made by the read loop itself, without holding up reading while it can.
@@ -1401,7 +1532,8 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
     /// server weakly, so a transport that outlives it answers with an error.
     static Task<std::string> dispatch_for_http(std::weak_ptr<Impl> weak, nlohmann::json json_msg,
                                                RequestContext request_context);
-    void dispatch_notification(const nlohmann::json& json_msg);
+    void dispatch_notification(const nlohmann::json& json_msg,
+                               const std::shared_ptr<const std::string>& principal);
     void dispatch_response(const nlohmann::json& json_msg) const;
     /// Sends a request to the client. @p related_request, when set, is the id as JSON text of the
     /// client request whose handler asks (see RequestScope::related_request).
@@ -1426,6 +1558,24 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
     /// session that cannot take it, such as one closing meanwhile, misses it without stopping the
     /// notification of the others.
     Task<void> send_broadcast(const std::string& method) const;
+    /// Sends notifications/elicitation/complete for @p id to the session that sent it, when that
+    /// session still runs, negotiated 2025-11-25 or later and declared URL-mode elicitation;
+    /// returns whether it was sent. The record of @p id ends whatever the outcome.
+    static Task<bool> complete_elicitation(std::shared_ptr<Registry> registry,
+                                           std::shared_ptr<const std::string> id);
+    /// As complete_elicitation(), only when @p target's session sent @p id.
+    static Task<bool> complete_own_elicitation(std::shared_ptr<Registry> registry,
+                                               ElicitationTarget target,
+                                               std::shared_ptr<const std::string> id);
+    static Task<bool> send_elicitation_complete(ElicitationTarget target,
+                                                std::shared_ptr<const std::string> id);
+    static void check_notification(std::string_view method,
+                                   const std::optional<nlohmann::json>& params);
+    /// Server::notify() after check_notification(): sends the notification to each session of the
+    /// registry that began with initialize.
+    static Task<void> notify_legacy_sessions(
+        std::shared_ptr<Impl> impl, std::shared_ptr<const std::string> method,
+        std::shared_ptr<const std::optional<nlohmann::json>> params);
     /// notify_resource_updated() in the same way.
     Task<void> broadcast_resource_updated(const std::string& uri) const;
     static Task<void> notify_resource_updated_on_strand(std::shared_ptr<Session> session,
@@ -1466,8 +1616,9 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
                                                  const RequestScope& scope);
     Task<std::string> handle_resource_templates_list_wire(const nlohmann::json& json_msg,
                                                           const RequestScope& scope);
-    Task<std::string> handle_subscribe_wire(const nlohmann::json& json_msg);
-    Task<std::string> handle_unsubscribe_wire(const nlohmann::json& json_msg);
+    Task<std::string> handle_subscribe_wire(const nlohmann::json& json_msg, const RequestScope& scope);
+    Task<std::string> handle_unsubscribe_wire(const nlohmann::json& json_msg,
+                                              const RequestScope& scope);
     Task<std::string> handle_prompts_list_wire(const nlohmann::json& json_msg,
                                                const RequestScope& scope);
     Task<std::string> handle_prompts_get_wire(const nlohmann::json& json_msg,
@@ -1652,6 +1803,9 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
     void end_listeners(ListenEnd reason, const std::shared_ptr<Session>& session = nullptr,
                        const std::string* key = nullptr);
     void remove_listener(const std::shared_ptr<Listener>& listener);
+    /// Hands the on_listen() callback the event of @p kind for @p listener; a callback that throws
+    /// throws from here.
+    void report_listen(const Listener& listener, ListenEventKind kind) const;
     /// Whether the session gets the plain list-changed notifications of 2025-11-25 and earlier. A
     /// session that only serves 2026-07-28 requests gets what its streams opted in to instead.
     [[nodiscard]] bool legacy_broadcast_wanted() const;

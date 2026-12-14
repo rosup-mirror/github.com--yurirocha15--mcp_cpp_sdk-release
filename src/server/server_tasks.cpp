@@ -50,8 +50,8 @@ void Server::set_tool_task_mode(const std::string& name, ToolTaskMode mode) {
             "Tool \"" + name +
             "\" runs as a task without a handler executor: a handler that blocks stalls the "
             "executor the server runs on. See Server::set_handler_executor().";
-        if (impl_->task_options.warning_handler) {
-            impl_->task_options.warning_handler(warning);
+        if (impl_->task_options.on_warning) {
+            impl_->task_options.on_warning(warning);
         } else {
             std::cerr << warning << '\n';
         }
@@ -227,6 +227,14 @@ Task<void> Server::Impl::run_task_worker(std::shared_ptr<Impl> impl,
     } catch (const detail::TaskAbandoned&) {
         // The task was cancelled, expired or its server went away: the store holds its outcome.
         abandoned = true;
+    } catch (const RequestError& failure) {
+        error = {
+            {"code", failure.code()},
+            {"message", detail::sanitize_for_diagnostics(failure.what())},
+        };
+        if (!failure.data().is_null()) {
+            error["data"] = failure.data();
+        }
     } catch (const InvalidParamsError& failure) {
         error = {{"code", mcp::constants::jsonrpc::g_INVALID_PARAMS}, {"message", failure.what()}};
     } catch (const nlohmann::json::exception&) {

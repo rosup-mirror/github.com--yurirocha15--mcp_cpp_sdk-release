@@ -156,7 +156,7 @@ task is findable by ``tasks/get`` from then on.
 The handler runs on the executor of ``Server::set_handler_executor()`` when one
 is set, and otherwise on the executor of the request. A handler that blocks
 stalls whatever else runs there, so ``set_tool_task_mode()`` writes a warning
-(``TaskOptions::warning_handler``, standard error by default) when no handler
+(``TaskOptions::on_warning``, standard error by default) when no handler
 executor is set.
 
 The handler is the same function as for a call that runs in place, and what it
@@ -310,10 +310,9 @@ with ``g_MISSING_REQUIRED_CLIENT_CAPABILITY``. Progress and log notifications ar
 not carried on the stream. Right after the acknowledgment the stream carries the
 state each honored task has at that moment, and then its changes, so a task that
 finishes while the stream opens is not missed. A client may still receive a state
-it already knows. Tasks work
-without streams, by polling, where the transport has none: ``HttpServerTransport``
-answers ``subscriptions/listen`` with ``g_METHOD_NOT_FOUND``, see
-:doc:`subscriptions`.
+it already knows. Tasks also work
+without a stream, by polling, for a client that does not open one; see
+:doc:`subscriptions` for the transports that carry it.
 
 HTTP
 ----

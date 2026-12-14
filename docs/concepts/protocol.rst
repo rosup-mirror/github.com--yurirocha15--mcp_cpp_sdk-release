@@ -3,9 +3,8 @@ Protocol Revisions
 
 The SDK serves protocol revision 2026-07-28, the newest one, and the older
 revisions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 on the same
-``Server`` and the same transports. This page describes the 2026-07-28 model,
-which is what a default ``Client`` and a default ``Server`` speak with each
-other.
+``Server`` and the same transports. A default ``Client`` and a default
+``Server`` speak the 2026-07-28 model with each other.
 
 The model in short
 ------------------
@@ -44,7 +43,8 @@ request, set ``RequestOptions::log_level``.
 
 On the server, a handler reads the parsed fields with
 ``Context::request_meta()``. It returns a ``RequestMetadata`` (declared in
-``mcp/protocol/request_meta.hpp``, with the ``g_META_*`` key names) for a
+``mcp/protocol/request_meta.hpp``; the key names are the ``g_META_*`` constants
+of ``mcp/core/constants.hpp``) for a
 2026-07-28 request, and a null pointer for a request of an older revision.
 
 .. code-block:: cpp
@@ -166,8 +166,8 @@ the same calls work there:
 2. The server answers the request with an ``input_required`` result. It holds
    the question under a key the server picked, and a ``requestState`` token.
 3. The client runs the handler it registered for that kind of question:
-   ``on_elicitation()``, ``set_roots()`` or ``on_roots_list()``, or an
-   ``on_request("sampling/createMessage", ...)`` handler.
+   ``on_elicitation()``, ``on_sampling()``, ``set_roots()`` or
+   ``on_roots_list()``.
 4. The client sends the request again, with a new id, the same method and
    parameters, the ``requestState`` and the answers in ``inputResponses``.
 5. The waiting handler resumes with the answer, and its result is the answer to
@@ -180,7 +180,7 @@ client retries one call. The timeout of the call covers all rounds. A question
 for which the client has no handler fails the call with an error that names the
 method.
 
-Some details to know:
+Details:
 
 * The ``requestState`` of stored state is a random token. It works once, for the same principal,
   method and parameters, and an unknown, expired or reused one is answered with
@@ -188,6 +188,13 @@ Some details to know:
 * A question that needs a capability the client did not declare in the request
   is answered with ``g_MISSING_REQUIRED_CLIENT_CAPABILITY`` (-32021), whose
   ``data.requiredCapabilities`` names it. The ``ctx`` call throws.
+* Questions the handler asks at the same time, such as the operands of
+  Boost.Asio's ``&&`` awaitable operator, share one ``input_required`` result.
+  The server sends it once no code of the handler runs or waits to run on its
+  executor and every question the handler has open is asked, so work that runs
+  next to an open question delays the result until the work waits or ends. A
+  question the handler asks after waiting for a timer or for I/O goes out in the
+  next round.
 * By default a waiting handler lives in the ``Server`` instance, and the retry
   must reach the same instance. Sealed request state removes that rule; see
   below.
@@ -302,7 +309,8 @@ to use one the client declared, and uses none a client did not declare.
 
 ``mcp/protocol/extensions.hpp`` has the helpers for both sides:
 ``declare_extension()``, ``declares_extension()`` and ``extension_settings()``.
-The one extension the SDK implements is :doc:`tasks`.
+The SDK implements the :doc:`tasks` extension of this revision and the official
+extensions that :doc:`extensions` lists.
 
 Subscriptions
 -------------

@@ -156,7 +156,7 @@ mcp::auth::MetadataFetchPolicy loopback_policy(const std::string& origin) {
     return policy;
 }
 
-mcp::auth::AuthorizationCallback echoing_callback(std::string* captured_url) {
+mcp::auth::AuthorizationHandler echoing_callback(std::string* captured_url) {
     return [captured_url](const mcp::auth::AuthorizationRequest& request)
                -> mcp::Task<mcp::auth::AuthorizationResponse> {
         if (captured_url != nullptr) {
@@ -381,16 +381,14 @@ TEST(AuthMetadataOriginAllowanceTest, WidensTheAllowListWithoutOverridingTheDeny
     EXPECT_EQ(mcp::auth::validate_metadata_url(policy, "http://127.0.0.1:1234/prm"),
               mcp::auth::MetadataUrlDecision::eOriginNotAllowed);
 
-    policy.origin_allowance = [](const std::string& origin) {
-        return origin == "http://127.0.0.1:1234";
-    };
+    policy.origin_allowance = [](std::string_view origin) { return origin == "http://127.0.0.1:1234"; };
     EXPECT_EQ(mcp::auth::validate_metadata_url(policy, "http://127.0.0.1:1234/prm"),
               mcp::auth::MetadataUrlDecision::eAllowed);
     EXPECT_EQ(mcp::auth::validate_metadata_url(policy, "http://127.0.0.1:5678/prm"),
               mcp::auth::MetadataUrlDecision::eOriginNotAllowed);
 
     // A denied origin stays denied even when the hook would admit it.
-    policy.origin_allowance = [](const std::string&) { return true; };
+    policy.origin_allowance = [](std::string_view) { return true; };
     EXPECT_EQ(mcp::auth::validate_metadata_url(policy, "http://127.0.0.1:9/prm"),
               mcp::auth::MetadataUrlDecision::eOriginDenied);
 
@@ -599,6 +597,10 @@ TEST(AuthClientIdentityLoopbackTest, FallsBackToDynamicRegistrationAndSendsAppli
     fixture.config.client_identity.metadata.client_name = "mcp-cpp-sdk";
     fixture.config.credential_store = fixture.credentials;
     fixture.config.policy = loopback_policy(server.origin());
+    std::vector<mcp::DeprecatedFeature> notices;
+    fixture.config.on_deprecation = [&notices](const mcp::DeprecationNotice& notice) {
+        notices.push_back(notice.feature);
+    };
 
     run_single_challenge(server, fixture, io_ctx, R"(Bearer resource_metadata=")" + base + R"(/prm")",
                          4);
@@ -607,6 +609,9 @@ TEST(AuthClientIdentityLoopbackTest, FallsBackToDynamicRegistrationAndSendsAppli
     ASSERT_TRUE(fixture.identity.has_value());
     EXPECT_EQ(fixture.identity->source, mcp::auth::ClientIdentitySource::eDynamicRegistration);
     EXPECT_EQ(fixture.identity->client_id, "registered-client");
+    // Protocol revision 2026-07-28 deprecates dynamic client registration.
+    EXPECT_EQ(notices,
+              std::vector<mcp::DeprecatedFeature>{mcp::DeprecatedFeature::eDynamicClientRegistration});
 
     ASSERT_EQ(server.count("/register"), 1U);
     const auto registration = json::parse(server.body_for("/register"));

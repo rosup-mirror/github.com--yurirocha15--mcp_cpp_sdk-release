@@ -7,9 +7,9 @@ applications, such as IDEs or chat interfaces, by providing real-time suggestion
 
 .. note::
 
-   The MCP ``completion/complete`` protocol supports completions for **prompts** (via
-   ``PromptReference``) and **resource templates** (via ``ResourceTemplateReference``). The
-   ``CompleteReference`` variant in this SDK reflects the spec exactly — it does **not** include
+   The MCP ``completion/complete`` protocol supports completions for prompts (via
+   ``PromptReference``) and resource templates (via ``ResourceTemplateReference``). The
+   ``CompleteReference`` variant in this SDK reflects the spec exactly: it does not include
    a tool reference type. Clients use a ``PromptReference`` or ``ResourceTemplateReference`` to
    identify what is being completed.
 
@@ -19,6 +19,7 @@ Overview
 Completions are triggered by the client using the ``completion/complete`` request. The server responds with a list of possible values based on the current argument name and partial value provided by the client.
 
 Key use cases include:
+
 - Auto-completing prompt argument values (e.g., programming language names, environment names).
 - Suggesting valid resource template URI components (e.g., file paths, identifiers).
 - Providing valid options for a configuration prompt.
@@ -69,7 +70,7 @@ CompleteParams
 
 The ``CompleteParams`` structure provides the context for the completion request:
 
-- ``ref``: A ``CompleteReference`` variant — either a ``PromptReference`` (``type: "ref/prompt"``) or a ``ResourceTemplateReference`` (``type: "ref/resource"``). This identifies which prompt or resource template the argument belongs to.
+- ``ref``: A ``CompleteReference`` variant, either a ``PromptReference`` (``type: "ref/prompt"``) or a ``ResourceTemplateReference`` (``type: "ref/resource"``). This identifies which prompt or resource template the argument belongs to.
 - ``argument``: The specific argument name and its current partial value.
 - ``context``: Optional additional context, such as values of other arguments already filled by the user.
 
@@ -93,14 +94,33 @@ Clients can request completions by calling ``client.complete()``. This is typica
    :end-before: // Test 2: Complete framework argument with "R"
    :dedent: 20
 
+Resource Template Completions
+-----------------------------
+
+A client completes the argument of a resource template with a
+``ResourceTemplateReference``, which names the template's URI template. The
+provider tells the references apart by the alternative of ``params.ref``:
+
+.. literalinclude:: ../../examples/features/completions.cpp
+   :language: cpp
+   :start-after: docs-begin: completion-resource-server
+   :end-before: docs-end: completion-resource-server
+   :dedent: 12
+
+The client asks the same way as for a prompt, with the reference of the template:
+
+.. literalinclude:: ../../examples/features/completions.cpp
+   :language: cpp
+   :start-after: docs-begin: completion-resource-client
+   :end-before: docs-end: completion-resource-client
+   :dedent: 20
+
 Example Walkthrough
 -------------------
 
 The completions example (``examples/features/completions.cpp``) demonstrates a full round-trip:
 
-1. **Server Setup**: The server registers a completion provider that knows how to suggest "language" and "framework" values for a prompt named ``code_analyzer``.
+1. **Server Setup**: The server registers a prompt named ``code_analyzer`` and a completion provider that suggests "language" and "framework" values for its arguments.
 2. **Client Request**: The client simulates a user typing "C" for the "language" argument of that prompt, using a ``PromptReference``.
 3. **Server Response**: The server filters its internal list and returns "C++" and "C" as suggestions.
 4. **Result Handling**: The client receives and prints the suggestions.
-
-This flow allows clients to provide interactive, type-ahead style interfaces for MCP prompts and resource templates.

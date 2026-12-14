@@ -287,9 +287,6 @@ void use_threadsafe_death_tests() {
 
 }  // namespace
 
-// ------------------------------------------------------------------------------------------------
-// Connections that succeed
-
 // A TLS failure is a transport failure: a cut-off connection is one of I/O, and every handshake
 // failure one of setting the connection up.
 TEST(TlsClientTest, EachReasonIsATransportErrorOfItsKind) {
@@ -394,9 +391,6 @@ TEST(TlsClientTest, PresentsAClientCertificateWhenTheServerRequiresOne) {
     EXPECT_TRUE(greet_failure(https_url(front.port()), with_tls(foreign)).has_value());
 }
 
-// ------------------------------------------------------------------------------------------------
-// Certificates and servers that are refused
-
 TEST(TlsClientTest, RefusesACertificateFromAnUntrustedAuthority) {
     const PlainServer server;
     const TlsFront front(front_for(certs().untrusted), server.port());
@@ -463,9 +457,6 @@ TEST(TlsClientTest, NoVersionInCommon) {
               TlsError::Reason::eProtocolVersion);
 }
 
-// ------------------------------------------------------------------------------------------------
-// Closing
-
 TEST(TlsClientTest, AClientEndsItsConnectionsWithCloseNotify) {
     const PlainServer server;
     int close_notifies = 0;
@@ -478,9 +469,6 @@ TEST(TlsClientTest, AClientEndsItsConnectionsWithCloseNotify) {
     }
     EXPECT_GE(close_notifies, 1);
 }
-
-// ------------------------------------------------------------------------------------------------
-// Connection reuse
 
 // A request goes on a connection an earlier answer came on, so further calls make no handshakes,
 // and the client ends its kept connections with close_notify when it closes.
@@ -519,6 +507,26 @@ TEST(TlsClientTest, RequestsShareTheConnectionsOfEarlierOnes) {
     }
 }
 
+// A client told to keep no connections makes one for each exchange instead.
+TEST(TlsClientTest, AClientThatKeepsNoConnectionsConnectsForEachExchange) {
+    const PlainServer server;
+    const TlsFront front(front_for(certs().server), server.port());
+    mcp::HttpEndpointOptions endpoint_options;
+    endpoint_options.configure =
+        [tls = with_tls(trusting(certs().ca))](mcp::HttpClientTransport& transport) {
+            tls(transport);
+            transport.set_max_idle_connections(0);
+        };
+    mcp::Client client(mcp::Endpoint::http(https_url(front.port()), std::move(endpoint_options)));
+    client.sync().connect("tls-test", "1.0");
+    for (int call = 0; call < 3; ++call) {
+        const auto before = front.handshakes();
+        EXPECT_FALSE(
+            client.sync().call_tool("greet", nlohmann::json::object()).isError.value_or(false));
+        EXPECT_EQ(front.handshakes(), before + 1);
+    }
+}
+
 // The client checks a kept connection before it sends on it: one the server has closed is not used.
 TEST(TlsClientTest, AConnectionTheServerClosedIsNotUsedAgain) {
     const PlainServer server;
@@ -536,9 +544,6 @@ TEST(TlsClientTest, AConnectionTheServerClosedIsNotUsedAgain) {
             client.sync().call_tool("greet", nlohmann::json::object()).isError.value_or(false));
     }
 }
-
-// ------------------------------------------------------------------------------------------------
-// Settings
 
 TEST(TlsClientTest, SettingsThatCannotBeUsed) {
     mcp::TlsClientOptions none;
@@ -746,9 +751,6 @@ TEST(TlsClientTest, AHostWithATrailingDotIsCheckedWithoutIt) {
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// Proxies
-
 TEST(TlsClientTest, ReachesAnHttpsServerThroughAProxyTunnel) {
     const PlainServer server({"mcp.example.test"});
     const TlsFront front(front_for(certs().server), server.port());
@@ -829,9 +831,6 @@ TEST(TlsClientTest, LoopbackAndListedHostsBypassTheProxy) {
     });
     EXPECT_EQ(proxy.connections(), 0);
 }
-
-// ------------------------------------------------------------------------------------------------
-// OAuth
 
 namespace {
 

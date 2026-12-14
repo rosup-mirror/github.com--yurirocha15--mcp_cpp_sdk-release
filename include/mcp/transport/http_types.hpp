@@ -69,23 +69,41 @@ struct ScopeRequestContext {
  * before anything is dispatched or any response stream is opened. Return every scope the operation
  * needs, together: the answer to a token that lacks one is a single `403` whose challenge names
  * all of them, so the client authorizes once. An empty list means the request needs no scope.
- * A provider that throws is answered `500`, as a validator that throws is.
+ * A provider that throws is answered `500`, as a validator that throws is. It runs on the thread
+ * that serves the request's connection, so it must not block.
  */
 using ScopeRequirementProvider = std::function<std::vector<std::string>(const ScopeRequestContext&)>;
 
-/// @brief Synchronous validator invoked at the HTTP boundary for a bearer token.
+/**
+ * @brief Synchronous validator invoked at the HTTP boundary for a bearer token.
+ *
+ * Runs on the thread that serves the request's connection, so it must not block; a decision that
+ * needs I/O belongs in an AsyncBearerTokenValidator. A validator that throws is answered `500`.
+ */
 using BearerTokenValidator = std::function<TokenValidation(std::string_view)>;
 
 /**
  * @brief Asynchronous validator invoked at the HTTP boundary for a bearer token.
  *
- * Use this when deciding on a token requires I/O — token introspection, a JWKS fetch — so the
+ * Use this when deciding on a token requires I/O (token introspection, a JWKS fetch), so the
  * decision suspends instead of blocking the executor that is concurrently serving MCP traffic.
  *
- * The token is passed by value: a view would point into the Beast request buffer, which is not
- * guaranteed to outlive a suspension.
+ * The token stays valid until the returned task completes.
  */
-using AsyncBearerTokenValidator = std::function<Task<TokenValidation>(std::string)>;
+using AsyncBearerTokenValidator = std::function<Task<TokenValidation>(std::string_view)>;
+
+/**
+ * @brief Returns the bearer token an HTTP client transport sends with a request; an empty string
+ * sends no Authorization header.
+ *
+ * Runs on the transport's executor before each request is sent, so it must not block. An exception
+ * it throws fails that request.
+ */
+using BearerTokenProvider = std::function<std::string()>;
+
+/// @brief Receives a warning from an HTTP client transport about its connection or what the server
+/// sent.
+using WarningHandler = std::function<void(std::string_view message)>;
 
 /**
  * @brief Extract a bearer token from an HTTP Authorization header.
@@ -112,7 +130,7 @@ struct BearerChallengeConfig {
     std::string resource_metadata;  ///< RFC 9728 metadata URL, sent as `resource_metadata="..."`.
     std::string scope;              ///< Space-delimited scopes, sent as `scope="..."`.
     std::string realm;              ///< RFC 7235 realm, sent as `realm="..."`.
-    std::string error;              ///< RFC 6750 §3.1 code such as `invalid_token`.
+    std::string error;              ///< RFC 6750 section 3.1 code such as `invalid_token`.
 };
 
 /**
@@ -169,7 +187,7 @@ MCP_API std::string format_protected_resource_metadata(const ProtectedResourceMe
 /**
  * @brief Build the absolute URL the metadata document is reachable at.
  *
- * The URL is the origin of `resource` — its scheme and authority — followed by
+ * The URL is the origin of `resource` (its scheme and authority) followed by
  * protected_resource_metadata_path(). It is built entirely from `resource`, never from the
  * address a transport happens to be bound to: behind a TLS terminator, a reverse proxy or a
  * container port mapping the listener's own origin is not the one clients can reach, so inferring
@@ -197,7 +215,9 @@ struct HttpConnectionLimits {
     /// closed. Zero means no limit.
     std::chrono::milliseconds request_read_timeout{
         mcp::constants::http_server::g_DEFAULT_REQUEST_READ_TIMEOUT};
-    /// Requests being handled at once. One past it is answered 503.
+    /// Requests being handled at once. One past it is answered 503. A GET event stream gives its
+    /// place back once its response head is written, so open streams are bounded by
+    /// max_connections and, for a session manager, SessionLimits::max_sessions instead.
     std::size_t max_requests{mcp::constants::http_server::g_DEFAULT_MAX_REQUESTS};
     /// Memory the requests being read or handled may hold together: a body by what has arrived
     /// while it is read, a JSON-RPC message by what it takes parsed. A request past it is answered
@@ -232,6 +252,23 @@ struct StreamOptions {
     /// (HttpConnectionLimits::max_request_bytes), so a notification the budget cannot hold is
     /// dropped too. A message larger than the limit is always dropped.
     std::size_t max_queued_bytes{mcp::constants::http_server::g_DEFAULT_MAX_QUEUED_BYTES};
+};
+
+/**
+ * @brief How an HTTP server transport writes the SSE streams of a session of protocol revision
+ *        2025-11-25 or earlier.
+ *
+ * @details The session's negotiated revision decides, not the MCP-Protocol-Version header of a
+ * request. A GET stream of a 2025-11-25 session always starts with an event that has an id and no
+ * data, which lets the client resume it with Last-Event-ID before it has carried anything.
+ */
+struct LegacyStreamOptions {
+    /// In a 2025-11-25 session, start each POST answered as an SSE stream with such an event too.
+    /// It goes ahead of the stream's first message, so a POST answered at once is still one body.
+    bool prime_post_streams{true};
+    /// The reconnection time a primed stream asks for in its first event's `retry` field. Unset,
+    /// the field is left out and the client chooses.
+    std::optional<std::chrono::milliseconds> sse_retry;
 };
 
 /**

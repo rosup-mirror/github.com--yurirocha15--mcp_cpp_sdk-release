@@ -13,10 +13,43 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mcp::auth {
+
+/**
+ * @brief A discovery document request answered with an HTTP error status.
+ *
+ * @details Thrown by OAuthHttpClient::get_json() for a status of 400 or more.
+ */
+class MCP_API MetadataStatusError : public std::runtime_error {
+   public:
+    /**
+     * @brief Construct the error for one answered request.
+     *
+     * @param status HTTP status of the answer.
+     * @param url URL that answered, the last one when redirects were followed.
+     * @param after_redirect Whether the answer came from a redirect target.
+     */
+    MetadataStatusError(unsigned int status, std::string url, bool after_redirect);
+
+    /** @return HTTP status of the answer. */
+    [[nodiscard]] unsigned int status() const noexcept { return status_; }
+
+    /** @return URL that answered. */
+    [[nodiscard]] const std::string& url() const noexcept { return url_; }
+
+    /** @return Whether the answer came from a redirect target rather than the URL asked for. */
+    [[nodiscard]] bool after_redirect() const noexcept { return after_redirect_; }
+
+   private:
+    unsigned int status_;
+    std::string url_;
+    bool after_redirect_;
+};
 
 /**
  * @brief Configuration for OAuth token exchange and refresh operations.
@@ -45,10 +78,11 @@ struct OAuthConfig {
  *
  * The resolver is called synchronously on the client's strand, so it must return promptly: while
  * it runs, every other request on the client, in every scope, waits behind it, and so does the
- * socket close that abort_pending() and a scope's abort() rely on.
+ * socket close that abort_pending() and a scope's abort() rely on. An exception it throws, or an
+ * address that does not parse, fails that request.
  */
 using HostResolver =
-    std::function<std::vector<std::string>(const std::string& host, const std::string& port)>;
+    std::function<std::vector<std::string>(std::string_view host, std::string_view port)>;
 
 class OAuthHttpClientScope;
 
@@ -165,8 +199,22 @@ class MCP_API OAuthHttpClient {
      *
      * @param url HTTP URL to fetch.
      * @return A task resolving to the parsed JSON body.
+     * @throws MetadataStatusError When the server answers with a status of 400 or more.
+     * @throws MetadataPolicyError When the fetch policy refuses the URL or a redirect target.
      */
     Task<nlohmann::json> get_json(const std::string& url);
+
+    /**
+     * @brief Fetch a JSON document from an OAuth discovery endpoint, naming a protocol revision.
+     *
+     * @param url HTTP URL to fetch.
+     * @param protocol_version `MCP-Protocol-Version` header value, sent on every hop; empty sends
+     *        no header.
+     * @return A task resolving to the parsed JSON body.
+     * @throws MetadataStatusError When the server answers with a status of 400 or more.
+     * @throws MetadataPolicyError When the fetch policy refuses the URL or a redirect target.
+     */
+    Task<nlohmann::json> get_json(const std::string& url, const std::string& protocol_version);
 
     /**
      * @brief Post a JSON document to an OAuth endpoint and read the JSON reply.
@@ -272,9 +320,8 @@ class MCP_API OAuthHttpClientScope {
                          std::shared_ptr<detail::OAuthScopeState> state);
 
     std::shared_ptr<OAuthHttpClient::Impl> impl_;
-    /// The latch itself, not a name for one held elsewhere. Every exchange issued through this
-    /// scope holds the same control block, so the flag lives exactly as long as someone can
-    /// still consult it and is freed once nobody can.
+    /// The abort latch. Every exchange issued through this scope holds the same control block, so
+    /// the flag lives as long as any of them can still consult it.
     std::shared_ptr<detail::OAuthScopeState> state_;
 };
 

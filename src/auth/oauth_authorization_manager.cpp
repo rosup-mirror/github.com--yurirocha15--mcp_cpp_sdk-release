@@ -2,8 +2,10 @@
 #include <mcp/auth/oauth_discovery.hpp>
 #include <mcp/auth/pkce.hpp>
 #include <mcp/core/async.hpp>
+#include <mcp/core/constants.hpp>
 
 #include "authorization_common.hpp"
+#include "mcp/detail/deprecation_reporter.hpp"
 #include "mcp/detail/text/encoding.hpp"
 #include "mcp/detail/text/secure_random.hpp"
 
@@ -57,8 +59,9 @@ using detail::union_scopes;
 /// Throws unless `endpoint` is fit to hand the application as the authorization URL, which it opens
 /// in a browser. The server names it, so it must be an absolute `https` URL (`http` only on loopback,
 /// when the policy allows plain HTTP there), outside the policy's denied origins, without a fragment
-/// (RFC 6749 §3.1), and made only of characters a URI may contain (RFC 3986 §2). A different origin
-/// from the other endpoints is allowed: the SDK never connects to this one, the browser does.
+/// (RFC 6749 section 3.1), and made only of characters a URI may contain (RFC 3986 section 2). A
+/// different origin from the other endpoints is allowed: the SDK never connects to this one, the
+/// browser does.
 void require_browser_safe_authorization_endpoint(const MetadataFetchPolicy& policy,
                                                  const std::string& endpoint) {
     const auto uri_character = [](unsigned char character) {
@@ -70,7 +73,7 @@ void require_browser_safe_authorization_endpoint(const MetadataFetchPolicy& poli
     bool acceptable = !endpoint.empty() && std::ranges::all_of(endpoint, uri_character);
     if (acceptable) {
         auto any_origin = policy;
-        any_origin.origin_allowance = [](const std::string& /*origin*/) { return true; };
+        any_origin.origin_allowance = [](std::string_view /*origin*/) { return true; };
         switch (validate_metadata_url(any_origin, endpoint)) {
             case MetadataUrlDecision::eAllowed:
             case MetadataUrlDecision::eAddressLinkLocal:
@@ -95,7 +98,7 @@ void require_browser_safe_authorization_endpoint(const MetadataFetchPolicy& poli
 /// server metadata, register a client with it, or persist those credentials.
 void require_resource_identifies_server(const std::string& resource, const std::string& server_url) {
     if (resource.empty()) {
-        // RFC 9728 §2 makes `resource` a required member; a PRM that omits it (or ships it
+        // RFC 9728 section 2 makes `resource` a required member; a PRM that omits it (or ships it
         // empty) does not meet the spec and must not be trusted silently.
         throw std::runtime_error("Protected resource metadata for server '" +
                                  sanitize_for_diagnostics(server_url) +
@@ -190,6 +193,11 @@ struct OAuthAuthorizationManager::Impl {
         BearerChallenge challenge;
         std::optional<ProtectedResourceMetadata> resource_metadata;
         std::optional<AuthServerMetadata> auth_metadata;
+        /// The server's origin, `legacy_origin`, is taken for its authorization server.
+        bool legacy_discovery{false};
+        std::string legacy_origin;
+        /// The origin published no metadata either, so the default endpoints are used.
+        bool default_endpoints{false};
         ClientIdentityServerFacts facts;
         std::optional<OAuthClientInformation> stored_identity;
         OAuthClientInformation identity;
@@ -210,7 +218,7 @@ struct OAuthAuthorizationManager::Impl {
     };
 
     Impl(const net::any_io_executor& executor, std::shared_ptr<TokenStore> store,
-         OAuthAuthorizationConfig authorization_config, AuthorizationCallback authorization_callback)
+         OAuthAuthorizationConfig authorization_config, AuthorizationHandler authorization_callback)
         : token_store(std::move(store)),
           flight_strand(net::make_strand(executor)),
           executor(executor),
@@ -400,6 +408,7 @@ struct OAuthAuthorizationManager::Impl {
             }
         }
 
+        owner.deprecations.report(DeprecatedFeature::eDynamicClientRegistration);
         operation->registration_response = co_await operation->http_client->post_json(
             *operation->facts.registration_endpoint,
             build_registration_request(owner.config.client_identity.metadata, operation->facts));
@@ -487,6 +496,115 @@ struct OAuthAuthorizationManager::Impl {
         return token_config;
     }
 
+    /// std::nullopt when the 2025-03-26 fallback may run. Otherwise the clause the error adds, or an
+    /// empty string when the application could not expect the fallback; the conditions are listed at
+    /// OAuthAuthorizationConfig::legacy_discovery_fallback.
+    static std::optional<std::string> legacy_discovery_refusal(const Impl& owner,
+                                                               const BearerChallenge& challenge,
+                                                               const std::string& origin) {
+        if (challenge.resource_metadata || origin.empty()) {
+            return std::string{};
+        }
+        {
+            std::scoped_lock lock(owner.state_mutex);
+            if (owner.resource_metadata_accepted) {
+                return std::string{};
+            }
+        }
+        if (!owner.config.legacy_discovery_fallback) {
+            return "the 2025-03-26 discovery fallback was not tried because legacy_discovery_fallback "
+                   "is false";
+        }
+        const auto& injected = owner.config.client_identity.pre_registered;
+        if (injected && !injected->issuer.empty() &&
+            canonical_metadata_url_origin(injected->issuer) != origin) {
+            return "the 2025-03-26 discovery fallback was not tried because the configured client "
+                   "credentials belong to an issuer on another origin";
+        }
+        return std::nullopt;
+    }
+
+    /// Whether @p url is the canonical @p origin or a path under it. The character after the origin
+    /// must end the URL or start a path, so a longer host name that begins with the origin fails.
+    static bool names_location_at_origin(const std::string& url, const std::string& origin) {
+        const auto written = metadata_url_origin(url);
+        if (written.empty() || canonical_metadata_url_origin(url) != origin) {
+            return false;
+        }
+        return url.size() == written.size() || url[written.size()] == '/';
+    }
+
+    /// Discovers the protected resource and its authorization server into @p operation, passing
+    /// the resource's document to @p accept first. When legacy_discovery_refusal() allows it, a
+    /// server without protected resource metadata gets a synthesized document naming its origin,
+    /// and the origin's authorization server metadata or, when absent, the default endpoints. The
+    /// synthesized documents are not cached, so metadata published later is read on the next
+    /// attempt. An issuer under a path of the origin is the one the request binds to; an issuer on
+    /// another origin still fails the issuer check.
+    static Task<void> discover_metadata(std::shared_ptr<ChallengeOperation> operation,
+                                        ProtectedResourceValidator accept) {
+        auto& owner = *operation->owner;
+        try {
+            operation->resource_metadata = co_await operation->discovery->discover_protected_resource(
+                owner.config.server_url, operation->challenge.resource_metadata, accept);
+        } catch (const MetadataNotFoundError& missing) {
+            operation->legacy_origin = canonical_metadata_url_origin(owner.config.server_url);
+            const auto refusal =
+                legacy_discovery_refusal(owner, operation->challenge, operation->legacy_origin);
+            if (refusal) {
+                if (refusal->empty()) {
+                    throw;
+                }
+                throw MetadataNotFoundError(std::string(missing.what()) + " (" + *refusal + ")");
+            }
+            operation->legacy_discovery = true;
+        }
+        if (!operation->legacy_discovery) {
+            {
+                std::scoped_lock lock(owner.state_mutex);
+                owner.resource_metadata_accepted = true;
+            }
+            operation->auth_metadata = co_await operation->discovery->discover_auth_server(
+                operation->resource_metadata->authorization_servers.front());
+            co_return;
+        }
+
+        {
+            ProtectedResourceMetadata stand_in;
+            stand_in.resource = owner.config.server_url;
+            stand_in.authorization_servers.push_back(operation->legacy_origin);
+            accept(stand_in);
+            operation->resource_metadata = std::move(stand_in);
+        }
+        try {
+            operation->auth_metadata = co_await operation->discovery->discover_auth_server(
+                operation->legacy_origin,
+                std::string(mcp::constants::protocol::g_PROTOCOL_VERSION_2025_03_26));
+        } catch (const MetadataNotFoundError&) {
+            operation->default_endpoints = true;
+        }
+        if (!operation->default_endpoints) {
+            const auto& issuer = operation->auth_metadata->issuer;
+            if (names_location_at_origin(issuer, operation->legacy_origin)) {
+                operation->resource_metadata->authorization_servers.front() = issuer;
+            }
+            co_return;
+        }
+        {
+            const auto& origin = operation->legacy_origin;
+            AuthServerMetadata defaults;
+            // No document names an issuer, so credentials bound to this origin match however
+            // the application spells it.
+            const auto& injected = owner.config.client_identity.pre_registered;
+            defaults.issuer = injected && !injected->issuer.empty() ? injected->issuer : origin;
+            defaults.authorization_endpoint = origin + "/authorize";
+            defaults.token_endpoint = origin + "/token";
+            defaults.registration_endpoint = origin + "/register";
+            operation->resource_metadata->authorization_servers.front() = defaults.issuer;
+            operation->auth_metadata = std::move(defaults);
+        }
+    }
+
     static Task<bool> run_challenge(std::shared_ptr<ChallengeOperation> operation) {
         auto& owner = *operation->owner;
 
@@ -514,11 +632,8 @@ struct OAuthAuthorizationManager::Impl {
         // The challenge's own metadata URL wins over the well-known fallback order. A fetch that
         // fails because cancel() aborted it is reported as the cancellation it is.
         try {
-            operation->resource_metadata = co_await operation->discovery->discover_protected_resource(
-                owner.config.server_url, operation->challenge.resource_metadata, std::move(accept));
-
-            operation->auth_metadata = co_await operation->discovery->discover_auth_server(
-                operation->resource_metadata->authorization_servers.front());
+            auto discovering = discover_metadata(operation, std::move(accept));
+            co_await std::move(discovering);
         } catch (...) {
             std::scoped_lock lock(owner.state_mutex);
             if (operation->flight->cancelled) {
@@ -526,8 +641,8 @@ struct OAuthAuthorizationManager::Impl {
             }
             throw;
         }
-        // RFC 8414 §3.3: the issuer a metadata document claims MUST be the location it was fetched
-        // from, compared byte-exact. Normalizing here would re-open the AS mix-up this closes.
+        // RFC 8414 section 3.3: the issuer a metadata document claims MUST be the location it was
+        // fetched from, compared byte-exact. Normalizing here would re-open the AS mix-up this closes.
         if (operation->auth_metadata->issuer.empty() ||
             operation->auth_metadata->issuer !=
                 operation->resource_metadata->authorization_servers.front()) {
@@ -544,10 +659,11 @@ struct OAuthAuthorizationManager::Impl {
                                                     operation->auth_metadata->authorization_endpoint);
         // MCP authorization: PKCE support is known only from the metadata, and a server that does
         // not list S256 in code_challenge_methods_supported must not receive an authorization
-        // request.
+        // request. The default endpoints have no such list; the request carries S256 regardless.
         const auto& pkce_methods = operation->auth_metadata->code_challenge_methods_supported;
-        if (!pkce_methods ||
-            std::find(pkce_methods->begin(), pkce_methods->end(), "S256") == pkce_methods->end()) {
+        if (!operation->default_endpoints &&
+            (!pkce_methods ||
+             std::find(pkce_methods->begin(), pkce_methods->end(), "S256") == pkce_methods->end())) {
             throw std::runtime_error(
                 "Authorization server metadata does not list S256 in "
                 "code_challenge_methods_supported");
@@ -564,6 +680,7 @@ struct OAuthAuthorizationManager::Impl {
 
         operation->request = build_request(owner, operation->challenge, *operation->resource_metadata,
                                            *operation->auth_metadata, operation->identity);
+        operation->request.legacy_discovery = operation->legacy_discovery;
         operation->token_config = build_token_config(owner, *operation->auth_metadata,
                                                      operation->request, operation->identity);
         {
@@ -594,7 +711,7 @@ struct OAuthAuthorizationManager::Impl {
             // that fails at consent or at the exchange must not point it at the new server.
             owner.token_config = operation->token_config;
             // What the server actually granted, falling back to what was asked for when the token
-            // response stays silent (RFC 6749 §5.1 makes `scope` optional in that case).
+            // response stays silent (RFC 6749 section 5.1 makes `scope` optional in that case).
             const auto& granted_scope =
                 operation->token.scope ? operation->token.scope : operation->request.scope;
             owner.granted = GrantedScope{.issuer = operation->request.issuer, .scope = granted_scope};
@@ -898,11 +1015,14 @@ struct OAuthAuthorizationManager::Impl {
     net::strand<net::any_io_executor> flight_strand;
     net::any_io_executor executor;
     OAuthAuthorizationConfig config;
-    AuthorizationCallback callback;
+    mcp::detail::DeprecationReporter deprecations{config.on_deprecation};
+    AuthorizationHandler callback;
     mutable std::mutex state_mutex;
     std::optional<AuthorizationRequest> last_request;
     std::optional<OAuthClientInformation> last_identity;
     std::optional<OAuthConfig> token_config;
+    /// Once set, a 404 for the document no longer triggers the 2025-03-26 fallback.
+    bool resource_metadata_accepted{false};
     /// The scope the last successful authorization was granted, with the issuer that granted it.
     struct GrantedScope {
         std::string issuer;
@@ -1017,10 +1137,10 @@ bool is_valid_client_metadata_url(const std::string& url) {
 OAuthAuthorizationManager::OAuthAuthorizationManager(const Executor& executor,
                                                      std::shared_ptr<TokenStore> token_store,
                                                      OAuthAuthorizationConfig config,
-                                                     AuthorizationCallback callback) {
-    if (!token_store || !callback) {
+                                                     AuthorizationHandler handler) {
+    if (!token_store || !handler) {
         throw std::invalid_argument(
-            "OAuthAuthorizationManager requires a token store and an authorization callback");
+            "OAuthAuthorizationManager requires a token store and an authorization handler");
     }
     if (config.client_identity.pre_registered &&
         (!config.client_id.empty() || config.client_secret || !config.client_issuer.empty())) {
@@ -1038,7 +1158,7 @@ OAuthAuthorizationManager::OAuthAuthorizationManager(const Executor& executor,
             sanitize_for_diagnostics(*metadata_url));
     }
     impl_ = std::make_shared<Impl>(executor.get(), std::move(token_store), std::move(config),
-                                   std::move(callback));
+                                   std::move(handler));
 }
 
 std::string OAuthAuthorizationManager::get_access_token() const {

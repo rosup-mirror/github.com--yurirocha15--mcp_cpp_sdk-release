@@ -6,7 +6,8 @@
 /// `initialize`. It shows:
 /// - ClientProtocol::pinned() pinning each of the four older revisions, and legacy() pinning
 ///   the newest of them (2025-11-25)
-/// - ping() and resources/subscribe, which exist only in those revisions
+/// - ping(), resources/subscribe, resources/unsubscribe and logging/setLevel, which exist only in
+///   those revisions
 /// - ServerProtocolPolicy and Server::set_protocol_policy(): which revisions a server serves, and
 ///   which versions `initialize` may negotiate
 /// - What a 2026-07-28 session does with the methods that revision removed
@@ -22,13 +23,16 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
-#include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace jsonrpc = mcp::constants::jsonrpc;
@@ -57,6 +61,7 @@ std::shared_ptr<mcp::Server> make_server(const mcp::ServerProtocolPolicy& policy
     mcp::ServerCapabilities::ResourcesCapability resources;
     resources.subscribe = true;
     caps.resources = resources;
+    caps.logging = json::object();
 
     auto server = std::make_shared<mcp::Server>(
         mcp::Implementation{"legacy-protocols-example-server", "1.0.0"}, caps);
@@ -174,10 +179,21 @@ mcp::Task<bool> exercise_legacy_pin(const asio::any_io_executor& executor) {
 mcp::Task<bool> exercise_subscribe(const asio::any_io_executor& executor) {
     bool ok = true;
     auto server = make_server(mcp::ServerProtocolPolicy{});
-    auto subscribed = std::make_shared<std::vector<std::string>>();
-    auto unsubscribed = std::make_shared<std::vector<std::string>>();
-    server->on_subscribe([subscribed](const std::string& uri) { subscribed->push_back(uri); });
-    server->on_unsubscribe([unsubscribed](const std::string& uri) { unsubscribed->push_back(uri); });
+    // docs-begin: legacy-subscription-callbacks
+    // The URIs each session subscribed to, by Context::session_key().
+    auto subscriptions = std::make_shared<std::map<std::uint64_t, std::set<std::string>>>();
+    auto ended = std::make_shared<bool>(false);
+    server->on_subscribe([subscriptions](const mcp::Context& ctx, std::string_view uri) {
+        (*subscriptions)[ctx.session_key()].emplace(uri);
+    });
+    server->on_unsubscribe([subscriptions](const mcp::Context& ctx, std::string_view uri) {
+        (*subscriptions)[ctx.session_key()].erase(std::string(uri));
+    });
+    server->on_session_end([subscriptions, ended](std::uint64_t session_key) {
+        subscriptions->erase(session_key);
+        *ended = true;
+    });
+    // docs-end: legacy-subscription-callbacks
     auto transport = start_server(server, executor);
 
     auto client_owner = make_client(std::move(transport), executor, mcp::ClientProtocol::legacy());
@@ -196,9 +212,11 @@ mcp::Task<bool> exercise_subscribe(const asio::any_io_executor& executor) {
 
     co_await client.connect(client_info(), mcp::ClientCapabilities{});
 
-    const std::optional<json> subscribe_params = json{{"uri", g_RESOURCE_URI}};
-    co_await client.send_request("resources/subscribe", subscribe_params);
-    ok &= check(subscribed->size() == 1 && subscribed->front() == g_RESOURCE_URI,
+    // docs-begin: legacy-subscribe
+    auto subscribing = client.subscribe_resource(g_RESOURCE_URI);
+    co_await std::move(subscribing);
+    // docs-end: legacy-subscribe
+    ok &= check(subscriptions->size() == 1 && subscriptions->begin()->second.contains(g_RESOURCE_URI),
                 "resources/subscribe reached Server::on_subscribe");
 
     co_await server->notify_resource_updated(g_RESOURCE_URI);
@@ -210,9 +228,23 @@ mcp::Task<bool> exercise_subscribe(const asio::any_io_executor& executor) {
     const bool got_list_changed = co_await wait_for(list_changed, executor);
     ok &= check(got_list_changed, "the session received notifications/tools/list_changed");
 
-    co_await client.send_request("resources/unsubscribe", subscribe_params);
-    ok &= check(unsubscribed->size() == 1, "resources/unsubscribe reached Server::on_unsubscribe");
+    // docs-begin: legacy-unsubscribe
+    auto unsubscribing = client.unsubscribe_resource(g_RESOURCE_URI);
+    co_await std::move(unsubscribing);
+    // docs-end: legacy-unsubscribe
+    ok &= check(subscriptions->size() == 1 && subscriptions->begin()->second.empty(),
+                "resources/unsubscribe reached Server::on_unsubscribe");
+
+    // docs-begin: legacy-set-level
+    // The server sends the log messages of a session from this level on.
+    auto setting_level = client.set_log_level(mcp::LoggingLevel::eWarning);
+    co_await std::move(setting_level);
+    // docs-end: legacy-set-level
+    ok &= check(server->get_log_level() == mcp::LoggingLevel::eWarning,
+                "logging/setLevel set the level the server filters with");
     client.close();
+    const bool session_ended = co_await wait_for(*ended, executor);
+    ok &= check(session_ended && subscriptions->empty(), "Server::on_session_end reported the session");
     co_return ok;
 }
 
@@ -266,7 +298,8 @@ mcp::Task<bool> exercise_modern_only_policy(const asio::any_io_executor& executo
     co_return ok;
 }
 
-/// A 2026-07-28 session has no ping and no resources/subscribe; the client says so locally.
+/// A 2026-07-28 session has no ping, resources/subscribe or logging/setLevel; the client says so
+/// locally.
 mcp::Task<bool> exercise_modern_contrast(const asio::any_io_executor& executor) {
     bool ok = true;
     auto transport = start_server(make_server(mcp::ServerProtocolPolicy{}), executor);
@@ -294,13 +327,23 @@ mcp::Task<bool> exercise_modern_contrast(const asio::any_io_executor& executor) 
 
     bool subscribe_failed = false;
     try {
-        const std::optional<json> subscribe_params = json{{"uri", g_RESOURCE_URI}};
-        co_await client.send_request("resources/subscribe", subscribe_params);
+        auto subscribing = client.subscribe_resource(g_RESOURCE_URI);
+        co_await std::move(subscribing);
     } catch (const mcp::McpError& error) {
         std::cout << "  resources/subscribe: " << error.what() << '\n';
         subscribe_failed = error.code() == jsonrpc::g_METHOD_NOT_FOUND;
     }
     ok &= check(subscribe_failed, "resources/subscribe fails with jsonrpc::g_METHOD_NOT_FOUND");
+
+    bool level_failed = false;
+    try {
+        auto setting_level = client.set_log_level(mcp::LoggingLevel::eWarning);
+        co_await std::move(setting_level);
+    } catch (const mcp::McpError& error) {
+        std::cout << "  logging/setLevel: " << error.what() << '\n';
+        level_failed = error.code() == jsonrpc::g_METHOD_NOT_FOUND;
+    }
+    ok &= check(level_failed, "logging/setLevel fails with jsonrpc::g_METHOD_NOT_FOUND");
     client.close();
     co_return ok;
 }

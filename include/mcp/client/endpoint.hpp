@@ -25,11 +25,13 @@ class Authenticator;
  */
 struct HttpEndpointOptions {
     /// Called with the HTTP transport before the client uses it, for settings such as
-    /// set_bearer_token_provider(), set_response_timeout() or set_warning_handler().
+    /// set_bearer_token_provider(), set_custom_headers(), set_response_timeout(),
+    /// set_max_message_bytes() or set_warning_handler().
     std::function<void(HttpClientTransport&)> configure;
     /// Makes the authenticator whose tokens the client sends, given the executor the client runs
     /// on; the client then talks to the server through an auth::OAuthClientTransport. Unset sends
-    /// no authorization.
+    /// no authorization. Called after configure, while the Client is constructed: an exception it
+    /// throws leaves the constructor, and a null result makes it throw std::invalid_argument.
     std::function<std::shared_ptr<auth::Authenticator>(const Executor&)> authenticator;
 };
 
@@ -87,6 +89,22 @@ class MCP_API Endpoint {
 
     /// Talk to the server at @p url over Streamable HTTP.
     static Endpoint http(std::string url, HttpEndpointOptions options = {});
+
+    /**
+     * @brief Talk to the server whose event stream is at @p url over the HTTP+SSE transport of
+     *        protocol revision 2024-11-05, see LegacySseClientTransport.
+     *
+     * @details The specification deprecates this transport; use http() for a server that offers
+     * Streamable HTTP.
+     *
+     * @deprecated The specification deprecates the HTTP+SSE transport (SEP-2596) since protocol
+     * revision 2025-03-26; it may remove it three months after SEP-2596 reaches Final. See the
+     * Deprecations guide.
+     */
+    MCP_DEPRECATED(
+        "SEP-2596: The HTTP+SSE transport is deprecated since protocol revision 2025-03-26; "
+        "earliest removal: three months after SEP-2596 reaches Final; use Streamable HTTP")
+    static Endpoint legacy_sse(std::string url);
 
     /// Use the transport @p factory makes, such as a WebSocketClientTransport or a transport of
     /// the application's own.

@@ -17,6 +17,7 @@ Context Server::Impl::make_context(std::shared_ptr<std::atomic<bool>> cancelled,
     auto session = session_snapshot();
     std::uint64_t epoch = 0;
     MessageSender message_sender;
+    const bool progress_requested = progress_token.has_value();
     if (task_run) {
         // A task's handler has no request to carry its notifications: log messages are dropped
         // and its progress goes to the task's status message.
@@ -37,6 +38,9 @@ Context Server::Impl::make_context(std::shared_ptr<std::atomic<bool>> cancelled,
     }
 
     RequestSender request_sender;
+    // A URL-mode elicitation of a legacy request in a session of 2025-11-25 or later is recorded,
+    // so that its completion goes to this session only.
+    std::optional<ElicitationTarget> elicitation_target;
     if (task_run) {
         request_sender = [task_run](std::string method, std::optional<nlohmann::json> params,
                                     std::optional<std::string> key) -> Task<nlohmann::json> {
@@ -71,7 +75,12 @@ Context Server::Impl::make_context(std::shared_ptr<std::atomic<bool>> cancelled,
                 "server-to-client requests are unavailable for a 2026-07-28 request");
         };
     } else {
-        request_sender = [impl = shared_from_this(), session, epoch, cancelled, related_request](
+        if (session && negotiated_at_least(mcp::constants::protocol::g_PROTOCOL_VERSION_2025_11_25)) {
+            elicitation_target =
+                ElicitationTarget{.server = weak_from_this(), .session = session, .epoch = epoch};
+        }
+        request_sender = [impl = shared_from_this(), session, epoch, cancelled, related_request,
+                          target = elicitation_target](
                              const std::string& method, const std::optional<nlohmann::json>& params,
                              const std::optional<std::string>&) -> Task<nlohmann::json> {
             if (session && Impl::session_epoch(*session) != epoch) {
@@ -84,8 +93,37 @@ Context Server::Impl::make_context(std::shared_ptr<std::atomic<bool>> cancelled,
                     "includeContext other than \"none\" needs a client that declares the "
                     "sampling.context capability");
             }
+            if (session) {
+                nlohmann::json request = {{"method", method}};
+                if (params) {
+                    request["params"] = *params;
+                }
+                if (auto missing = impl->missing_session_capabilities(request); !missing.empty()) {
+                    throw RequestError(mcp::constants::jsonrpc::g_MISSING_REQUIRED_CLIENT_CAPABILITY,
+                                       "The request needs a capability the client did not declare",
+                                       {{"requiredCapabilities", std::move(missing)}});
+                }
+            }
+            // Recorded once the client is known to take it, for notify_elicitation_complete().
+            if (target && method == methods::g_ELICITATION_CREATE && params &&
+                params->value("mode", "") == "url") {
+                impl->registry->elicitations.record(params->at("elicitationId").get<std::string>(),
+                                                    *target, ElicitationRecords::Clock::now());
+            }
             return impl->send_request(cancelled, method, params, related_request);
         };
+    }
+
+    // A 2026-07-28 request declares its own capabilities and belongs to no session.
+    std::shared_ptr<const ClientCapabilities> declared;
+    std::uint64_t declared_session_key = 0;
+    if (request_meta) {
+        declared =
+            std::shared_ptr<const ClientCapabilities>(request_meta, &request_meta->clientCapabilities);
+    } else {
+        std::scoped_lock lock(client_capabilities_mutex);
+        declared = declared_client_capabilities;
+        declared_session_key = session_key;
     }
 
     Context context{*transport,
@@ -97,6 +135,21 @@ Context Server::Impl::make_context(std::shared_ptr<std::atomic<bool>> cancelled,
                     std::move(request_meta),
                     std::move(principal),
                     mrtr ? mrtr->replaying : nullptr};
+    detail::ContextRouting::set_deprecation_reporter(context, registry->deprecations);
+    if (mrtr && !task_run && !progress_requested) {
+        detail::ContextRouting::mark_progress_token_placeholder(context);
+    }
+    detail::ContextRouting::set_client(context, std::move(declared), declared_session_key);
+    if (mrtr && !task_run) {
+        detail::ContextRouting::set_input_activity(context, mrtr->activity);
+    }
+    if (elicitation_target) {
+        detail::ContextRouting::set_elicitation_completer(
+            context, [registry = registry, target = *elicitation_target](const std::string& id) {
+                return Impl::complete_own_elicitation(registry, target,
+                                                      std::make_shared<const std::string>(id));
+            });
+    }
     if (notification_rate_limit.burst > 0) {
         detail::ContextRouting::set_notification_budget(
             context, std::make_shared<detail::NotificationBudget>(notification_rate_limit,
@@ -149,10 +202,10 @@ MessageSender Server::Impl::notification_route(
             return Impl::skip_write();
         }
         if (related_request) {
-            return session->writer->write_related(std::make_shared<const std::string>(message),
-                                                  related_request);
+            return session->writer.write_related(std::make_shared<const std::string>(message),
+                                                 related_request);
         }
-        return session->writer->write_message(message);
+        return session->writer.write_message(message);
     };
 }
 
@@ -161,7 +214,7 @@ MessageSender Server::Impl::notification_route(
 Task<void> Server::Impl::dispatch_request(nlohmann::json json_msg,
                                           std::shared_ptr<const std::string> principal) {
     auto session = session_snapshot();
-    if (!session || !session->writer) {
+    if (!session) {
         throw std::runtime_error("server dispatch requires an active session");
     }
     const auto epoch = Impl::session_epoch(*session);
@@ -211,7 +264,7 @@ Task<void> Server::Impl::dispatch_request(nlohmann::json json_msg,
     forget();
     // A 2026-07-28 request belongs to no session, so a session ending does not orphan it.
     if (!modern && Impl::session_epoch(*session) != epoch) {
-        // The client ended this request's session while it ran; the answer is for nobody now.
+        // The client ended this request's session while it ran; the answer has no recipient.
         co_return;
     }
     if (modern && cancelled->load(std::memory_order_relaxed)) {
@@ -222,7 +275,7 @@ Task<void> Server::Impl::dispatch_request(nlohmann::json json_msg,
         // The handler wrote its answer itself (a subscription the server closed).
         co_return;
     }
-    co_await session->writer->write_message(wire);
+    co_await session->writer.write_message(wire);
 }
 
 Task<std::string> Server::Impl::dispatch_request_wire(
@@ -249,11 +302,20 @@ Task<std::string> Server::Impl::dispatch_request_wire(
     // [gcc11-sso: scope-before-await] DO NOT use optional<string> for error state.
     nlohmann::json error_payload;
     int error_code = mcp::constants::jsonrpc::g_INTERNAL_ERROR;
+    // The `data` of a g_URL_ELICITATION_REQUIRED answer; null for any other.
+    nlohmann::json error_data;
+    bool modern_request = false;
+    // Read at the start, since another session may be current by the time the handler throws.
+    const auto request_session = session_snapshot();
+    const std::uint64_t request_epoch = request_session ? session_epoch(*request_session) : 0;
+    const bool request_session_emits_url_errors =
+        negotiated_at_least(mcp::constants::protocol::g_PROTOCOL_VERSION_2025_11_25);
 
     try {
         // A request naming its protocol version in _meta is served on its own, without
         // initialize, and leaves the lifecycle and log level of a session untouched.
         if (checked_modern ? *checked_modern : detail::is_modern_request(json_msg, method)) {
+            modern_request = true;
             // [gcc11-sso: named-aggregate-arg] DO NOT pass RequestScope{...} inside the co_await.
             RequestScope scope{
                 .meta = nullptr,
@@ -344,9 +406,9 @@ Task<std::string> Server::Impl::dispatch_request_wire(
         } else if (method == methods::g_RESOURCES_TEMPLATES_LIST) {
             co_return co_await handle_resource_templates_list_wire(json_msg, legacy_scope);
         } else if (method == methods::g_RESOURCES_SUBSCRIBE) {
-            co_return co_await handle_subscribe_wire(json_msg);
+            co_return co_await handle_subscribe_wire(json_msg, legacy_scope);
         } else if (method == methods::g_RESOURCES_UNSUBSCRIBE) {
-            co_return co_await handle_unsubscribe_wire(json_msg);
+            co_return co_await handle_unsubscribe_wire(json_msg, legacy_scope);
         } else if (method == methods::g_PROMPTS_LIST) {
             co_return co_await handle_prompts_list_wire(json_msg, legacy_scope);
         } else if (method == methods::g_PROMPTS_GET) {
@@ -359,6 +421,25 @@ Task<std::string> Server::Impl::dispatch_request_wire(
             co_return make_error_wire(json_msg.at("id").get<RequestId>(),
                                       mcp::constants::jsonrpc::g_METHOD_NOT_FOUND,
                                       "Method not found: " + std::string(method));
+        }
+    } catch (const UrlElicitationRequired& required) {
+        if (json_msg.contains("id")) {
+            error_payload = detail::sanitize_for_diagnostics(required.what());
+            if (!modern_request && request_session_emits_url_errors) {
+                try {
+                    error_data = url_elicitation_error_data(required, request_session, request_epoch);
+                    error_code = mcp::constants::jsonrpc::g_URL_ELICITATION_REQUIRED;
+                } catch (const std::invalid_argument&) {
+                    // An id another session uses fails the request as any other exception does,
+                    // without telling this client about that session.
+                }
+            }
+        }
+    } catch (const RequestError& error) {
+        if (json_msg.contains("id")) {
+            error_code = error.code();
+            error_payload = detail::sanitize_for_diagnostics(error.what());
+            error_data = error.data();
         }
     } catch (const InvalidParamsError& error) {
         error_code = mcp::constants::jsonrpc::g_INVALID_PARAMS;
@@ -382,6 +463,10 @@ Task<std::string> Server::Impl::dispatch_request_wire(
         }
     }
 
+    if (!error_data.is_null()) {
+        co_return make_error_wire(json_msg.at("id").get<RequestId>(), error_code,
+                                  error_payload.get<std::string>(), std::move(error_data));
+    }
     if (!error_payload.is_null()) {
         co_return make_error_wire(json_msg.at("id").get<RequestId>(), error_code,
                                   error_payload.get<std::string>());
@@ -477,6 +562,12 @@ const std::string& initialize_result_text(InitializeResult result) {
     return s_last.text;
 }
 
+/// A key no other session of the process has; never 0.
+std::uint64_t next_session_key() {
+    static std::atomic<std::uint64_t> s_next{1};
+    return s_next.fetch_add(1, std::memory_order_relaxed);
+}
+
 }  // namespace
 
 Task<std::string> Server::Impl::handle_initialize_wire(const nlohmann::json& json_msg,
@@ -492,6 +583,8 @@ Task<std::string> Server::Impl::handle_initialize_wire(const nlohmann::json& jso
     init_result.instructions = instructions;
 
     if (update_lifecycle) {
+        // A session this server began before has ended, as one an HttpServerTransport deleted.
+        report_session_end();
         {
             const auto& params = json_msg.at("params");
             const auto declared = params.find("capabilities");
@@ -499,6 +592,10 @@ Task<std::string> Server::Impl::handle_initialize_wire(const nlohmann::json& jso
             client_capabilities = declared != params.end() && declared->is_object()
                                       ? *declared
                                       : nlohmann::json::object();
+            negotiated_version = init_result.protocolVersion;
+            declared_client_capabilities =
+                std::make_shared<const ClientCapabilities>(initialize_request.capabilities);
+            session_key = next_session_key();
         }
         if (auto current = session_snapshot(); current && current->http_transport != nullptr) {
             const auto epoch = session_epoch(*current);
@@ -579,10 +676,21 @@ Task<nlohmann::json> Server::Impl::call_on_handler_strand(const TypeErasedHandle
     if (handler_executor) {
         const auto loop = co_await boost::asio::this_coro::executor;
         detail::ContextRouting::through_loop(ctx, loop);
-        co_return co_await detail::run_on_pool(*handler_executor,
-                                               call_handler(handler, ctx, arguments));
+        // A handler that can ask the client runs counted, so that its request parks only once
+        // every part of it waits.
+        co_return co_await detail::run_on_pool(*handler_executor, call_handler(handler, ctx, arguments),
+                                               detail::ContextRouting::input_activity(ctx));
     }
     auto executor = co_await boost::asio::this_coro::executor;
+    auto activity = detail::ContextRouting::input_activity(ctx);
+    if (activity) {
+        // Runs counted, as on the handler executor.
+        auto strand =
+            detail::is_strand_executor(executor) ? executor : detail::make_strand_executor(executor);
+        const boost::asio::any_io_executor counted =
+            detail::CountingExecutor(std::move(strand), std::move(activity));
+        co_return co_await detail::spawn_awaitable(counted, call_handler(handler, ctx, arguments));
+    }
     if (detail::is_strand_executor(executor)) {
         co_return co_await handler(ctx, arguments);
     }
@@ -610,7 +718,14 @@ Task<nlohmann::json> Server::Impl::call_tool_handler(const ToolRegistration& too
             }
         }
         co_return co_await call_on_handler_strand(tool.handler, ctx, arguments);
+    } catch (const RequestError&) {
+        throw;
     } catch (const std::exception& error) {
+        // A session of 2025-11-25 answers this one with a JSON-RPC error instead of a tool error.
+        if (dynamic_cast<const UrlElicitationRequired*>(&error) != nullptr &&
+            emits_url_elicitation_error(ctx.request_meta() != nullptr)) {
+            throw;
+        }
         co_return nlohmann::json(
             make_tool_error_result(detail::sanitize_for_diagnostics(error.what())));
     } catch (...) {
@@ -736,7 +851,11 @@ Task<nlohmann::json> Server::Impl::call_task_preparation(const ToolRegistration&
     };
     try {
         co_return co_await call_on_handler_strand(run, ctx, arguments);
+    } catch (const RequestError&) {
+        throw;
     } catch (const std::exception& error) {
+        // A preparation runs only for a 2026-07-28 request, which has no URL elicitation error, so
+        // UrlElicitationRequired gets an error result here as any other exception does.
         co_return nlohmann::json(
             make_tool_error_result(detail::sanitize_for_diagnostics(error.what())));
     } catch (...) {
@@ -1036,65 +1155,70 @@ Task<std::string> Server::Impl::handle_resource_templates_list_wire(const nlohma
                                CacheTarget::eResourceTemplatesList);
 }
 
-Task<std::string> Server::Impl::handle_subscribe_wire(const nlohmann::json& json_msg) {
+Task<std::string> Server::Impl::handle_subscribe_wire(const nlohmann::json& json_msg,
+                                                      const RequestScope& scope) {
     auto params =
         deserialize_request_params<ResourceSubscribeParams>(json_msg, methods::g_RESOURCES_SUBSCRIBE);
-    auto handler = build_middleware_chain(
-        [this, uri = std::move(params.uri)](Context&, const nlohmann::json&) -> Task<nlohmann::json> {
-            auto session = session_snapshot();
-            if (session) {
-                if (!session->subscriptions.contains(uri)) {
-                    const auto epoch = Impl::session_epoch(*session);
-                    const auto full = [&session, &uri] {
-                        return session->subscriptions.size() >=
-                                   mcp::detail::constants::server::g_MAX_SUBSCRIPTIONS ||
-                               session->subscription_bytes + uri.size() >
-                                   mcp::detail::constants::server::g_MAX_SUBSCRIPTION_BYTES;
-                    };
-                    if (full()) {
-                        // Subscriptions of a session that ended are only dropped lazily.
-                        for (auto it = session->subscriptions.begin();
-                             it != session->subscriptions.end();) {
-                            if (it->second != epoch) {
-                                session->subscription_bytes -= it->first.size();
-                                it = session->subscriptions.erase(it);
-                            } else {
-                                ++it;
-                            }
-                        }
+    auto handler = build_middleware_chain([this, uri = std::move(params.uri)](
+                                              Context& ctx,
+                                              const nlohmann::json&) -> Task<nlohmann::json> {
+        auto session = session_snapshot();
+        if (session && !session->subscriptions.contains(uri)) {
+            const auto epoch = Impl::session_epoch(*session);
+            const auto full = [&session, &uri] {
+                return session->subscriptions.size() >=
+                           mcp::detail::constants::server::g_MAX_SUBSCRIPTIONS ||
+                       session->subscription_bytes + uri.size() >
+                           mcp::detail::constants::server::g_MAX_SUBSCRIPTION_BYTES;
+            };
+            if (full()) {
+                // Subscriptions of a session that ended are only dropped lazily.
+                for (auto it = session->subscriptions.begin(); it != session->subscriptions.end();) {
+                    if (it->second != epoch) {
+                        session->subscription_bytes -= it->first.size();
+                        it = session->subscriptions.erase(it);
+                    } else {
+                        ++it;
                     }
-                    if (full()) {
-                        throw InvalidParamsError("Too many resource subscriptions");
-                    }
-                    session->subscription_bytes += uri.size();
                 }
-                session->subscriptions[uri] = Impl::session_epoch(*session);
             }
-            if (subscribe_handler) {
-                subscribe_handler(uri);
+            if (full()) {
+                throw InvalidParamsError("Too many resource subscriptions");
             }
-            co_return nlohmann::json::object();
-        });
-    auto ctx = make_context();
+        }
+        if (subscribe_handler) {
+            subscribe_handler(ctx, uri);
+        }
+        if (session &&
+            session->subscriptions.insert_or_assign(uri, Impl::session_epoch(*session)).second) {
+            session->subscription_bytes += uri.size();
+        }
+        co_return nlohmann::json::object();
+    });
+    auto ctx = make_context(scope.cancelled, std::nullopt, scope.meta, scope.session_request,
+                            scope.notifications, scope.principal, scope.mrtr, scope.related_request);
     nlohmann::json handler_result = co_await handler(ctx, json_msg.at("params"));
     co_return make_result_wire(json_msg.at("id").get<RequestId>(), handler_result);
 }
 
-Task<std::string> Server::Impl::handle_unsubscribe_wire(const nlohmann::json& json_msg) {
+Task<std::string> Server::Impl::handle_unsubscribe_wire(const nlohmann::json& json_msg,
+                                                        const RequestScope& scope) {
     auto params = deserialize_request_params<ResourceUnsubscribeParams>(
         json_msg, methods::g_RESOURCES_UNSUBSCRIBE);
-    auto handler = build_middleware_chain(
-        [this, uri = std::move(params.uri)](Context&, const nlohmann::json&) -> Task<nlohmann::json> {
+    auto handler =
+        build_middleware_chain([this, uri = std::move(params.uri)](
+                                   Context& ctx, const nlohmann::json&) -> Task<nlohmann::json> {
+            if (unsubscribe_handler) {
+                unsubscribe_handler(ctx, uri);
+            }
             auto session = session_snapshot();
             if (session && session->subscriptions.erase(uri) != 0) {
                 session->subscription_bytes -= uri.size();
             }
-            if (unsubscribe_handler) {
-                unsubscribe_handler(uri);
-            }
             co_return nlohmann::json::object();
         });
-    auto ctx = make_context();
+    auto ctx = make_context(scope.cancelled, std::nullopt, scope.meta, scope.session_request,
+                            scope.notifications, scope.principal, scope.mrtr, scope.related_request);
     nlohmann::json handler_result = co_await handler(ctx, json_msg.at("params"));
     co_return make_result_wire(json_msg.at("id").get<RequestId>(), handler_result);
 }
@@ -1198,7 +1322,7 @@ const std::string& Server::Impl::server_info_meta() const {
             meta[std::string(mcp::constants::meta::g_META_SERVER_INFO)] = server_info;
             server_info_meta_text = detail::dump_json(meta);
         } catch (const nlohmann::json::exception&) {
-            // Left empty: each result then has the identity inserted, and fails, as before.
+            // Left empty: each result then has the identity inserted, and fails.
         }
     });
     return server_info_meta_text;

@@ -6,6 +6,194 @@ Versioning; a `0.x` version is a stable release unless its version has an
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+### Highlights
+
+- **Deprecations of 2026-07-28.** The APIs of Roots, Sampling, Logging,
+  dynamic client registration and `includeContext` other than `"none"` carry
+  `[[deprecated]]`, and the first use of a deprecated feature reaches an
+  `on_deprecation` handler, or prints one line on standard error without one.
+- **URL elicitation.** A server handler answers with the -32042 URL
+  elicitation required error and tells the client when the elicitation
+  completes; the client reads both.
+- **HTTP+SSE.** Clients and servers speak the deprecated HTTP+SSE transport of
+  2024-11-05, for peers that predate Streamable HTTP.
+- **Graceful HTTP shutdown.** `Server::run_http()` takes `HttpRunOptions` with
+  loop threads, start, drain and shutdown callbacks and timeouts, and answers
+  the requests it is serving at shutdown, within the shutdown timeout.
+- **Certificate renewal.** `set_tls()` works while a server listens, so new
+  connections get a renewed certificate without a restart.
+- **Sessions and handlers.** `Server::on_session_end()`, subscription callbacks
+  that see the request's `Context`, `Context::session_key()`,
+  `client_capabilities()` and `progress_token()`, `mcp::RequestError` for a
+  handler's own JSON-RPC error, and `Client::is_closed()`.
+- **HTTP client.** Custom request headers, such as an API key, on every
+  request, a limit on response size, and a set number of idle connections kept
+  for later requests.
+- **Performance.** The client parses each message once, requests take fewer
+  copies, scans and system calls, and an idle Streamable HTTP session of
+  2025-11-25 or earlier takes about a third of the heap it did.
+- **One callback convention.** The callbacks of the public API follow one
+  convention for names, aliases and parameters; the migration notes list what
+  was renamed.
+
+### Added
+
+- The Chocolatey package has an icon.
+- `set_tls()` on `HttpServerTransport` and `StreamableHttpSessionManager` also
+  works while listening, so new connections get a renewed certificate without a
+  restart.
+- `HttpClientTransport::set_max_message_bytes()` sets the largest response body,
+  SSE line or SSE event the client accepts, 16 MiB by default.
+- `Server::run_http()` takes `HttpRunOptions` (loop threads, `on_start`,
+  `on_drain_start`, `on_shutdown`, drain and shutdown timeouts), and the session
+  manager gains `drain()` and `get_executor()`.
+- `Server::on_deprecation()`, `ClientOptions::on_deprecation` and
+  `OAuthAuthorizationConfig::on_deprecation` receive a notice when the object
+  first uses a deprecated feature.
+- `mcp::constants::include_context` names the values of `includeContext`;
+  `g_THIS_SERVER` and `g_ALL_SERVERS` are deprecated.
+- `Server::notify_elicitation_complete()` and
+  `Context::notify_elicitation_complete()` tell the session that sent a URL
+  elicitation that it completed; `Client::on_elicitation_complete()` reports it.
+- A handler throws `UrlElicitationRequired` to answer a 2025-11-25 request with
+  the -32042 error, which `url_elicitations_required()` reads on the client.
+- `Client::subscribe_resource()`, `unsubscribe_resource()` and the deprecated
+  `set_log_level()` send `resources/subscribe`, `resources/unsubscribe` and
+  `logging/setLevel`.
+- `Server::notify()` sends a notification of another method to sessions of
+  2025-11-25 and earlier, and `Server::on_listen()` reports each listen stream
+  that opens or closes.
+- `OAuthAuthorizationManager` authorizes at a 2025-03-26 server that publishes
+  no protected resource metadata, unless `legacy_discovery_fallback` is false.
+- `Endpoint::legacy_sse()` and `StreamableHttpSessionManager::set_legacy_sse()`
+  speak the deprecated HTTP+SSE transport of 2024-11-05 as client and server.
+- `Server::on_roots_list_changed()`, deprecated with Roots, reports each
+  `notifications/roots/list_changed` that a client of 2025-11-25 or earlier
+  sends.
+- `examples/features/` shows image, audio and embedded-resource content, binary
+  resources, URL-mode elicitation, the HTTP+SSE transport, resource-template
+  completion and roots changes.
+- The documentation has a feature matrix that links each tier-assessment feature
+  to its API reference, guide and example.
+- `CONTRIBUTING.md` points to the contributing guide, and `MAINTENANCE.md`
+  commits to an SDK release within 30 days of each specification release.
+- `Context::progress_token()`, `client_capabilities()` and `session_key()` give
+  a handler the progress token its client sent, the capabilities that client
+  declared and a key for its session.
+- A handler throws `mcp::RequestError` to answer its request with a JSON-RPC
+  error of the code, message and data it gives.
+- `RequestOptions::input_answerer` answers the questions of one 2026-07-28 call
+  in place of the client's handlers, and declares that call's capabilities.
+- `HttpClientTransport::set_max_idle_connections()` sets how many connections
+  the client keeps open for later exchanges, 4 by default.
+- `HttpRunOptions::event_store_capacity` and `event_store_max_bytes` limit the
+  events each session of 2025-11-25 or earlier keeps for `Last-Event-ID`.
+- `HttpClientTransport::set_custom_headers()` and
+  `LegacySseClientTransport::set_custom_headers()` send the application's own
+  headers, such as an API key, on every request to the server.
+- `Server::on_session_end()` reports each session of 2025-11-25 or earlier once
+  it ends, with the `Context::session_key()` of its requests.
+- `Client::is_closed()` tells whether a client is closed for good, which a
+  request failing with `g_CONNECTION_CLOSED` does not tell on its own.
+
+### Changed
+
+- The callbacks of the public API follow one convention for names, aliases and
+  parameters; the migration notes list what was renamed.
+- The documentation moved to [mcp-cpp-sdk.yurirocha.com](https://mcp-cpp-sdk.yurirocha.com/), and links to the old address redirect there.
+- The installation guide has a page for each platform, each with its install, upgrade and uninstall steps.
+- The client parses each message it receives once, with the fast JSON parser
+  the servers use, and hands each response's result to the caller without
+  copying it.
+- The HTTP client reads up to 8 KiB of a response at once instead of 512 bytes
+  and, outside Windows, checks an idle plain TCP connection with one system call
+  instead of four.
+- Without a handler, the first use of a deprecated protocol feature prints one
+  line on standard error; setting `MCP_SILENCE_DEPRECATION_NOTICES` stops it.
+- `Context::elicit()` throws `std::invalid_argument` for an `elicitationId` that
+  another session has in progress.
+- In a 2025-11-25 session, a POST answered as an SSE stream starts with a priming
+  event; `set_legacy_stream_options()` turns it off or adds a `retry` field.
+- Over Streamable HTTP, a message that belongs to no request and that no stream
+  can carry waits for its 2025-11-25 or earlier session's first GET stream, up
+  to the queue and byte limits.
+- An open GET event stream gives back its `HttpConnectionLimits::max_requests`
+  place once its response head is written; `max_connections` and the session
+  limit bound open streams.
+- For the requests of a `StreamableHttpSessionManager` session,
+  `Context::principal()` names the principal of the request that created the
+  session, instead of an empty string.
+- The client and the server check how deeply a message nests only when the fast
+  JSON parser leaves it to nlohmann::json, instead of scanning every message.
+- `Client::send_request()` and `SyncClient::send_request()` take the params by
+  value, so a caller can move them in, and the client copies them fewer times
+  before sending them.
+- `Server::on_subscribe()` and `on_unsubscribe()` callbacks receive the request's
+  `Context` and run before the change is recorded; an exception they throw
+  refuses it.
+- An idle Streamable HTTP session of 2025-11-25 or earlier takes about 3.3 KB of
+  heap instead of 9.3 KB, as measured in a gateway holding 1,000 such sessions.
+
+### Deprecated
+
+- The APIs of Roots, Sampling, Logging, dynamic client registration and
+  `includeContext` other than `"none"` carry `[[deprecated]]`, citing the
+  proposal and earliest removal.
+- The HTTP+SSE transport (`LegacySseClientTransport`, `Endpoint::legacy_sse()`
+  and `set_legacy_sse()`) carries `[[deprecated]]`; the specification deprecates
+  it.
+
+### Removed
+
+- The Homebrew tap has no bottle for macOS on Intel, which Homebrew stopped
+  supporting in September 2026; build the SDK from source there.
+
+### Fixed
+
+- `Server::run_http()` now answers the requests being served at shutdown, within
+  the shutdown timeout, including 2026-07-28 calls awaiting a client's answer,
+  instead of closing their connections.
+- `HttpClientTransport` retries a 2026-07-28 call after the header-mismatch error
+  (-32020) only when it comes with status 400; with another status, the error
+  reaches the caller.
+- Questions a 2026-07-28 handler asks at the same time share one
+  `input_required` result, on the request strand and on the handler executor
+  alike.
+- In a session of 2025-11-25 or earlier, `Context::elicit()`, `sample_llm()` and
+  `request_roots()` throw `RequestError` without sending when the client did not
+  declare the capability they need.
+- With `Endpoint::stdio()` and a restart policy, a request made from
+  `StdioProcessOptions::on_exit` waits for the restarted server instead of
+  failing with connection closed.
+- A middleware sees the request's `Context::principal()` for
+  `resources/subscribe` and `resources/unsubscribe`, instead of an empty string.
+
+### Migrating from 0.4.0
+
+- A build that treats warnings as errors and uses a deprecated feature defines
+  `MCP_DISABLE_DEPRECATION_ATTRIBUTES`, or moves to the migration path the
+  warning names.
+- Callbacks given to `Server::on_subscribe()` and `on_unsubscribe()` take a
+  `const mcp::Context&` before the URI, and the URI as `std::string_view`.
+- `Client::NotificationCallback` and `ProgressCallback` are renamed
+  `NotificationHandler` and `ProgressHandler`.
+- `auth::AuthorizationCallback` is renamed `AuthorizationHandler`, and
+  `auth::ProtectedResourceAcceptor` is renamed `ProtectedResourceValidator`.
+- `CompletionHandler` is renamed `CompletionProvider`, and
+  `TaskOptions::warning_handler` is renamed `on_warning`.
+- `ITransport::InteractionObserver` and `set_interaction_observer()` are renamed
+  `InteractionHandler` and `set_interaction_handler()`.
+- `auth::HostResolver` and `MetadataFetchPolicy::origin_allowance` take their
+  text as `std::string_view` instead of `const std::string&`.
+- `TaskOptions::on_warning`, `HttpClientTransport::set_warning_handler()` and
+  `StdioSessionOptions::on_restart_failed` take their text as `std::string_view`.
+- `auth::TokenValidator` and `AsyncBearerTokenValidator` take the token as
+  `std::string_view`, which stays valid until their task completes.
+- `mcp::constants::event_store::g_MAX_BYTES` is renamed `g_DEFAULT_MAX_BYTES`,
+  the default of `HttpRunOptions::event_store_max_bytes`.
+
 ## [0.4.0] - 2026-11-26
 
 ### Highlights

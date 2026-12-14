@@ -1,6 +1,6 @@
 /**
  * @file auth_oauth_test.cpp
- * @brief Tests for OAuth 2.1 core (Task 17) and discovery (Task 18)
+ * @brief Tests for OAuth 2.1 core and discovery
  */
 
 #include <gtest/gtest.h>
@@ -28,9 +28,11 @@
 #include <mcp/core/constants.hpp>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "mcp/detail/constants.hpp"
@@ -900,7 +902,7 @@ TEST_F(DiscoveryTest, DiscoverAuthServerFallsBackToOIDC) {
     int request_count = 0;
 
     mcp_test::spawn_detached(io_ctx_, [&]() -> asio::awaitable<void> {
-        // First request: oauth-authorization-server → 404
+        // First request: oauth-authorization-server -> 404
         {
             auto socket = co_await acceptor.async_accept(asio::use_awaitable);
             beast::tcp_stream stream(std::move(socket));
@@ -918,7 +920,7 @@ TEST_F(DiscoveryTest, DiscoverAuthServerFallsBackToOIDC) {
             stream.socket().shutdown(asio::ip::tcp::socket::shutdown_both, ec);
         }
 
-        // Second request: openid-configuration → 200
+        // Second request: openid-configuration -> 200
         {
             auto socket = co_await acceptor.async_accept(asio::use_awaitable);
             beast::tcp_stream stream(std::move(socket));
@@ -1013,6 +1015,242 @@ TEST_F(DiscoveryTest, FailureNamesWhyEachWellKnownUrlMissed) {
         << failure;
     EXPECT_NE(failure.find("; " + base + "/.well-known/openid-configuration: "), std::string::npos)
         << failure;
+}
+
+namespace {
+
+struct DiscoveryOutcome {
+    std::exception_ptr failure;
+    std::vector<std::string> targets;
+};
+
+DiscoveryOutcome run_discovery(const mcp_test::LoopbackServer::Handler& handler,
+                               const std::optional<std::string>& challenge_path = std::nullopt,
+                               bool auth_server = false) {
+    asio::io_context io_ctx;
+    mcp_test::LoopbackServer server(io_ctx);
+    const auto base = server.base_url();
+    server.set_handler(handler);
+    mcp_test::spawn_detached(io_ctx, server.serve(4));
+
+    DiscoveryOutcome outcome;
+    mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+        auto http_client = std::make_shared<mcp::auth::OAuthHttpClient>(io_ctx.get_executor());
+        mcp::auth::MetadataFetchPolicy policy;
+        policy.allowed_origins.push_back(base);
+        policy.allow_plain_http_loopback = true;
+        http_client->set_metadata_policy(policy);
+        mcp::auth::OAuthDiscoveryClient discovery(http_client, std::chrono::seconds(60));
+        try {
+            if (auth_server) {
+                (void)co_await discovery.discover_auth_server(base);
+            } else {
+                std::optional<std::string> challenge_url;
+                if (challenge_path) {
+                    challenge_url = base + *challenge_path;
+                }
+                (void)co_await discovery.discover_protected_resource(base + "/mcp", challenge_url);
+            }
+        } catch (...) {
+            outcome.failure = std::current_exception();
+        }
+        server.close();
+    });
+    io_ctx.run();
+    outcome.targets = server.targets();
+    return outcome;
+}
+
+bool is_not_found(const std::exception_ptr& failure) {
+    try {
+        std::rethrow_exception(failure);
+    } catch (const mcp::auth::MetadataNotFoundError&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+}  // namespace
+
+TEST(AuthDiscoveryAbsenceTest, EveryWellKnownLocationAnswering404Or410IsAbsence) {
+    const auto outcome = run_discovery([](const http::request<http::string_body>& request) {
+        return mcp_test::status_response(std::string(request.target()) ==
+                                                 "/.well-known/oauth-protected-resource"
+                                             ? http::status::gone
+                                             : http::status::not_found);
+    });
+    ASSERT_NE(outcome.failure, nullptr);
+    EXPECT_TRUE(is_not_found(outcome.failure));
+    const std::vector<std::string> expected{"/.well-known/oauth-protected-resource/mcp",
+                                            "/.well-known/oauth-protected-resource"};
+    EXPECT_EQ(outcome.targets, expected);
+
+    const auto auth_outcome = run_discovery(
+        [](const http::request<http::string_body>&) {
+            return mcp_test::status_response(http::status::not_found);
+        },
+        std::nullopt, true);
+    ASSERT_NE(auth_outcome.failure, nullptr);
+    EXPECT_TRUE(is_not_found(auth_outcome.failure));
+    EXPECT_EQ(auth_outcome.targets.size(), 2U);
+}
+
+TEST(AuthDiscoveryAbsenceTest, AnyOtherFailureAmongTheLocationsIsNotAbsence) {
+    struct Case {
+        const char* name;
+        mcp_test::LoopbackServer::Handler root_answer;
+    };
+    const std::vector<Case> cases{
+        {"server error",
+         [](const http::request<http::string_body>&) {
+             return mcp_test::status_response(http::status::internal_server_error);
+         }},
+        {"unauthorized",
+         [](const http::request<http::string_body>&) {
+             return mcp_test::status_response(http::status::unauthorized);
+         }},
+        {"malformed document",
+         [](const http::request<http::string_body>&) {
+             http::response<http::string_body> response{http::status::ok, 11};
+             response.set(http::field::content_type, "application/json");
+             response.body() = "{not json";
+             return response;
+         }},
+        {"404 after a redirect",
+         [](const http::request<http::string_body>& request) {
+             if (std::string(request.target()) == "/moved") {
+                 return mcp_test::status_response(http::status::not_found);
+             }
+             http::response<http::string_body> response{http::status::found, 11};
+             response.set(http::field::location, "/moved");
+             return response;
+         }},
+    };
+    for (const auto& entry : cases) {
+        SCOPED_TRACE(entry.name);
+        const auto outcome = run_discovery([&entry](const http::request<http::string_body>& request) {
+            if (std::string(request.target()) == "/.well-known/oauth-protected-resource/mcp") {
+                return mcp_test::status_response(http::status::not_found);
+            }
+            return entry.root_answer(request);
+        });
+        ASSERT_NE(outcome.failure, nullptr);
+        EXPECT_FALSE(is_not_found(outcome.failure));
+    }
+}
+
+TEST(AuthDiscoveryAbsenceTest, AConnectionClosedWithoutAnAnswerIsNotAbsence) {
+    asio::io_context io_ctx;
+    asio::ip::tcp::acceptor acceptor(io_ctx, {asio::ip::make_address("127.0.0.1"), 0});
+    const auto port = acceptor.local_endpoint().port();
+    const auto base = "http://127.0.0.1:" + std::to_string(port);
+
+    mcp_test::spawn_detached(io_ctx, [&]() -> asio::awaitable<void> {
+        // The path-based location answers 404; the root one reads the request and hangs up.
+        for (int answer = 0; answer < 2; ++answer) {
+            auto socket = co_await acceptor.async_accept(asio::use_awaitable);
+            beast::tcp_stream stream(std::move(socket));
+            beast::flat_buffer buffer;
+            http::request<http::string_body> req;
+            co_await http::async_read(stream, buffer, req, asio::use_awaitable);
+            if (answer == 0) {
+                http::response<http::string_body> res{http::status::not_found, req.version()};
+                res.prepare_payload();
+                co_await http::async_write(stream, res, asio::use_awaitable);
+            }
+            beast::error_code ec;
+            stream.socket().shutdown(asio::ip::tcp::socket::shutdown_both, ec);
+        }
+    });
+
+    std::exception_ptr failure;
+    mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+        auto http_client = std::make_shared<mcp::auth::OAuthHttpClient>(io_ctx.get_executor());
+        http_client->set_metadata_policy(loopback_policy(port));
+        mcp::auth::OAuthDiscoveryClient discovery(http_client, std::chrono::seconds(60));
+        try {
+            (void)co_await discovery.discover_protected_resource(base + "/mcp", std::nullopt);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    io_ctx.run();
+
+    ASSERT_NE(failure, nullptr);
+    EXPECT_FALSE(is_not_found(failure));
+}
+
+TEST(AuthDiscoveryAbsenceTest, A404AtTheChallengeUrlIsNotAbsence) {
+    const auto outcome = run_discovery(
+        [](const http::request<http::string_body>&) {
+            return mcp_test::status_response(http::status::not_found);
+        },
+        std::string("/custom/prm.json"));
+    ASSERT_NE(outcome.failure, nullptr);
+    EXPECT_FALSE(is_not_found(outcome.failure));
+    const std::vector<std::string> expected{"/custom/prm.json"};
+    EXPECT_EQ(outcome.targets, expected);
+}
+
+TEST(AuthDiscoveryAbsenceTest, APolicyRefusalIsNotAbsence) {
+    asio::io_context io_ctx;
+    std::exception_ptr failure;
+    mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+        auto http_client = std::make_shared<mcp::auth::OAuthHttpClient>(io_ctx.get_executor());
+        // The default policy admits no plain-http origin, so every location is refused unsent.
+        mcp::auth::OAuthDiscoveryClient discovery(http_client, std::chrono::seconds(60));
+        try {
+            (void)co_await discovery.discover_protected_resource("http://127.0.0.1:9/mcp",
+                                                                 std::nullopt);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    io_ctx.run();
+
+    ASSERT_NE(failure, nullptr);
+    EXPECT_FALSE(is_not_found(failure));
+    EXPECT_THROW(std::rethrow_exception(failure), mcp::auth::MetadataPolicyError);
+}
+
+TEST(AuthDiscoveryAbsenceTest, TheStatusErrorNamesTheStatusUrlAndRedirect) {
+    asio::io_context io_ctx;
+    mcp_test::LoopbackServer server(io_ctx);
+    const auto base = server.base_url();
+    server.set_handler([](const http::request<http::string_body>& request) {
+        const std::string target(request.target());
+        if (target == "/start") {
+            http::response<http::string_body> response{http::status::moved_permanently, 11};
+            response.set(http::field::location, "/gone");
+            return response;
+        }
+        return mcp_test::status_response(target == "/gone" ? http::status::gone
+                                                           : http::status::not_found);
+    });
+    mcp_test::spawn_detached(io_ctx, server.serve(3));
+
+    std::vector<std::tuple<unsigned int, std::string, bool>> seen;
+    mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+        auto http_client = std::make_shared<mcp::auth::OAuthHttpClient>(io_ctx.get_executor());
+        mcp::auth::MetadataFetchPolicy policy;
+        policy.allowed_origins.push_back(base);
+        policy.allow_plain_http_loopback = true;
+        http_client->set_metadata_policy(policy);
+        for (const auto* path : {"/missing", "/start"}) {
+            try {
+                (void)co_await http_client->get_json(base + path);
+            } catch (const mcp::auth::MetadataStatusError& error) {
+                seen.emplace_back(error.status(), error.url(), error.after_redirect());
+            }
+        }
+        server.close();
+    });
+    io_ctx.run();
+
+    ASSERT_EQ(seen.size(), 2U);
+    EXPECT_EQ(seen[0], std::make_tuple(404U, base + "/missing", false));
+    EXPECT_EQ(seen[1], std::make_tuple(410U, base + "/gone", true));
 }
 
 TEST_F(DiscoveryTest, CacheHitSkipsNetworkCall) {
@@ -1119,7 +1357,7 @@ TEST(AuthOAuthHttpClientDefaultPolicyTest, PolicyLessClientRefusesAnHttpLoopback
 
     int resolver_calls = 0;
     client.set_host_resolver(
-        [&resolver_calls](const std::string&, const std::string&) -> std::vector<std::string> {
+        [&resolver_calls](std::string_view, std::string_view) -> std::vector<std::string> {
             ++resolver_calls;
             return {"127.0.0.1"};
         });
@@ -1223,7 +1461,7 @@ TEST(AuthOAuthHttpClientUrlTest, AnIpv6LiteralHostIsResolvedWithoutItsBrackets) 
         policy.allow_plain_http_loopback = true;
         client.set_metadata_policy(policy);
         client.set_host_resolver(
-            [&](const std::string& host, const std::string& service) -> std::vector<std::string> {
+            [&](std::string_view host, std::string_view service) -> std::vector<std::string> {
                 resolved_host = host;
                 resolved_port = service;
                 return {"127.0.0.1"};
@@ -1257,7 +1495,7 @@ TEST(AuthOAuthHttpClientUrlTest, TextAfterAnIpv6LiteralOtherThanAPortIsRefused) 
         policy.allowed_origins.push_back("http://[::1]");
         policy.allow_plain_http_loopback = true;
         client.set_metadata_policy(policy);
-        client.set_host_resolver([&](const std::string&, const std::string&) {
+        client.set_host_resolver([&](std::string_view, std::string_view) {
             resolved = true;
             return std::vector<std::string>{"127.0.0.1"};
         });
@@ -1352,14 +1590,10 @@ TEST(AuthOAuthHttpClientScopeTest, AnAbortedScopeStopsOnlyItsOwnRequests) {
     EXPECT_EQ(server.authorizations()[3], "Basic c2NvcGVk");
 }
 
-// -------------------------------------------------------------------------------------------
-// The metadata policy and the host resolver must be installable as ONE change.
-//
-// The fixture is two HTTP servers sharing a port on two loopback addresses, each naming itself
-// in its body. Every request targets `http://localhost:<port>/doc`, so the installed resolver
-// alone decides which server answers, and the body IS the classification: a body of "new" can
-// only be produced by the NEW resolver under the OLD, wider allow list -- the defect, on the wire.
-// -------------------------------------------------------------------------------------------
+// The metadata policy and the host resolver must be installable as one change. Two HTTP servers
+// share a port on two loopback addresses and each names itself in its body. Every request targets
+// `http://localhost:<port>/doc`, so the installed resolver alone decides which server answers: a
+// body of "new" under the old, wider allow list means the two were not installed together.
 namespace {
 
 /// One loopback HTTP server that answers every request with its own name.
@@ -1411,14 +1645,11 @@ class NamedLoopbackServer {
     std::string name_;
 };
 
-/// Whether this environment has promised a second loopback address.
+/// Whether MCP_REQUIRE_TWIN_LOOPBACK=1 declares that a second loopback address exists.
 ///
 /// Every OAuthSetterPairAtomicity test needs a port free on both 127.0.0.1 and 127.0.0.2, and skips
-/// when there is none. On a host or container without 127.0.0.2 that silently skips every one of them
-/// while the suite still reports green. Where the second address is known to exist (Linux, where
-/// 127.0.0.0/8 is bound whole), set MCP_REQUIRE_TWIN_LOOPBACK=1 and a missing port fails the run
-/// instead of skipping it. CI sets it on Linux; the default stays a skip so the suite remains
-/// runnable anywhere.
+/// when there is none. Where the second address exists (Linux binds 127.0.0.0/8 whole), the variable
+/// makes a missing port fail the run instead. CI sets it on Linux.
 [[nodiscard]] bool twin_loopback_is_required() {
     const char* const flag = std::getenv("MCP_REQUIRE_TWIN_LOOPBACK");
     return flag != nullptr && std::string_view(flag) == "1";
@@ -1497,10 +1728,10 @@ struct TwinFixture {
     std::string url;
     mcp::auth::MetadataFetchPolicy wide;
     mcp::auth::MetadataFetchPolicy narrow;
-    mcp::auth::HostResolver resolver_old = [](const std::string&, const std::string&) {
+    mcp::auth::HostResolver resolver_old = [](std::string_view, std::string_view) {
         return std::vector<std::string>{"127.0.0.1"};
     };
-    mcp::auth::HostResolver resolver_new = [](const std::string&, const std::string&) {
+    mcp::auth::HostResolver resolver_new = [](std::string_view, std::string_view) {
         return std::vector<std::string>{"127.0.0.2"};
     };
 };
@@ -1510,7 +1741,7 @@ struct TwinFixture {
 ///
 /// The fixture binds the port itself and keeps it. Probing for a free port and binding it
 /// afterwards leaves a gap, and ctest runs these tests as parallel processes that all search the
-/// same range: two of them found the same port free and the slower one failed to bind it.
+/// same range.
 std::unique_ptr<TwinFixture> open_twin_fixture() {
     for (unsigned short port = 18140; port < 18200; ++port) {
         try {
@@ -1538,13 +1769,13 @@ std::unique_ptr<TwinFixture> open_twin_fixture() {
 
 }  // namespace
 
-// The hazard itself, with the race taken out of it: the exchange is started at a point the test
-// chooses, inside the gap between the two setter calls. It sees the new resolver under the old,
-// wider allow list every time, because that is simply what the client's state is at that instant.
+// The mixed state with the race taken out: the exchange starts at a point the test chooses, inside
+// the gap between the two setter calls, and sees the new resolver under the old, wider allow list
+// every time.
 //
-// This is the positive control for the test below: it shows the fixture tells the two servers
-// apart and that the mixed state is reachable at all. It does not pin a defect that a later change
-// could fix. Two separate calls always have a moment between them, which is why configure() exists.
+// This is the positive control for the test below: the fixture tells the two servers apart and the
+// mixed state is reachable. Two separate calls always have a moment between them, which is why
+// configure() exists.
 TEST(OAuthSetterPairAtomicity, TheTwoSingleSettersLeaveAWindowAnExchangeCanFallInto) {
     MCP_TWIN_FIXTURE_OR_SKIP(fixture);
 
@@ -1583,7 +1814,7 @@ TEST(OAuthSetterPairAtomicity, TheTwoSingleSettersLeaveAWindowAnExchangeCanFallI
     EXPECT_EQ(classify_exchange(failure, body), Observed::new_server) << "body was " << body.dump();
 }
 
-// The regression. An application that moves between two whole configurations with a millisecond
+// An application that moves between two whole configurations with a millisecond
 // of its own work between the two calls admits, on nearly every narrowing, an exchange directed
 // by the new resolver and validated against the old allow list. Applied as one unit there is no
 // instant at which that state exists, so the count is zero rather than small.
@@ -1684,7 +1915,7 @@ TEST(OAuthSetterPairAtomicity, ReconfiguringAsOnePairNeverExposesTheNewResolverU
         << transitions.load() << " narrowings";
 }
 
-// Guards the regression above from passing for the wrong reason: a configure() that quietly
+// Guards the test above from passing for the wrong reason: a configure() that quietly
 // dropped its resolver argument would also never produce a "new" body. Each call here installs a
 // configuration and the exchange that follows must show BOTH halves of it.
 TEST(OAuthSetterPairAtomicity, ConfigureInstallsBothOfItsArguments) {

@@ -11,7 +11,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <iterator>
 #include <mcp/core/executor.hpp>
@@ -64,11 +63,13 @@ class EventStore {
     /**
      * @brief Construct an event store with a given capacity.
      *
-     * @param capacity Maximum number of events to retain. Past
-     *        mcp::constants::event_store::g_MAX_BYTES the oldest go first as well.
+     * @param capacity Maximum number of events to retain.
+     * @param max_bytes Most bytes of event data to retain. Past either limit the oldest events go
+     *        first, and the newest is kept whatever its size.
      */
-    explicit EventStore(std::size_t capacity = mcp::constants::event_store::g_DEFAULT_CAPACITY)
-        : capacity_(capacity) {}
+    explicit EventStore(std::size_t capacity = mcp::constants::event_store::g_DEFAULT_CAPACITY,
+                        std::size_t max_bytes = mcp::constants::event_store::g_DEFAULT_MAX_BYTES)
+        : capacity_(capacity), max_bytes_(max_bytes) {}
 
     /**
      * @brief Append an event to the store and return its assigned ID.
@@ -81,10 +82,15 @@ class EventStore {
         auto id = std::to_string(++next_id_);
         stored_bytes_ += data.size();
         events_.push_back(StoredEvent{.id = id, .stream = std::move(stream), .data = std::move(data)});
-        while (events_.size() > capacity_ ||
-               (events_.size() > 1 && stored_bytes_ > mcp::constants::event_store::g_MAX_BYTES)) {
-            stored_bytes_ -= events_.front().data.size();
-            events_.pop_front();
+        while (size() > capacity_ || (size() > 1 && stored_bytes_ > max_bytes_)) {
+            // Moving the event out frees its strings now; its slot goes at the next compaction.
+            const StoredEvent evicted = std::move(events_[first_]);
+            ++first_;
+            stored_bytes_ -= evicted.data.size();
+        }
+        if (first_ * 2 >= events_.size()) {
+            events_.erase(events_.begin(), live_begin());
+            first_ = 0;
         }
         return id;
     }
@@ -96,9 +102,9 @@ class EventStore {
      * @return The stream given to append(), or std::nullopt if the event is not stored.
      */
     [[nodiscard]] std::optional<std::string> stream_of(const std::string& event_id) const {
-        for (const auto& event : events_) {
-            if (event.id == event_id) {
-                return event.stream;
+        for (auto it = live_begin(); it != events_.end(); ++it) {
+            if (it->id == event_id) {
+                return it->stream;
             }
         }
         return std::nullopt;
@@ -112,11 +118,11 @@ class EventStore {
      *         last_event_id belongs to, or std::nullopt if last_event_id has been evicted.
      */
     [[nodiscard]] std::optional<SseEventList> events_after(const std::string& last_event_id) const {
-        if (events_.empty()) {
+        if (size() == 0) {
             return SseEventList{};
         }
 
-        auto it = events_.begin();
+        auto it = live_begin();
         bool found = false;
         for (; it != events_.end(); ++it) {
             if (it->id == last_event_id) {
@@ -147,9 +153,9 @@ class EventStore {
      */
     [[nodiscard]] SseEventList all_events() const {
         SseEventList result;
-        result.reserve(events_.size());
-        for (const auto& event : events_) {
-            result.emplace_back(event.id, event.data);
+        result.reserve(size());
+        for (auto it = live_begin(); it != events_.end(); ++it) {
+            result.emplace_back(it->id, it->data);
         }
         return result;
     }
@@ -159,7 +165,7 @@ class EventStore {
      *
      * @return The current number of stored events.
      */
-    [[nodiscard]] std::size_t size() const { return events_.size(); }
+    [[nodiscard]] std::size_t size() const { return events_.size() - first_; }
 
     /**
      * @brief Get the maximum capacity of the store.
@@ -173,6 +179,7 @@ class EventStore {
      */
     void clear() {
         events_.clear();
+        first_ = 0;
         stored_bytes_ = 0;
         next_id_ = 0;
     }
@@ -184,9 +191,18 @@ class EventStore {
         std::string data;
     };
 
+    [[nodiscard]] std::vector<StoredEvent>::const_iterator live_begin() const {
+        return events_.begin() + static_cast<std::ptrdiff_t>(first_);
+    }
+
     std::size_t capacity_;
+    std::size_t max_bytes_;
     std::size_t stored_bytes_{0};
-    std::deque<StoredEvent> events_;
+    /// Unlike libstdc++'s std::deque, allocates nothing while empty. Evicted events stay at the
+    /// front until they are half of it, so each event is moved about once.
+    std::vector<StoredEvent> events_;
+    /// Index of the oldest stored event in events_.
+    std::size_t first_{0};
     std::uint64_t next_id_{0};
 };
 
@@ -275,6 +291,14 @@ class MCP_API HttpServerTransport final : public ITransport {
      */
     void set_stream_options(StreamOptions options);
 
+    /**
+     * @brief Set how the SSE streams of a session of 2025-11-25 or earlier are written.
+     *
+     * @throws std::invalid_argument If LegacyStreamOptions::sse_retry is not positive.
+     * @throws std::logic_error If listen() has already been called or the transport is closed.
+     */
+    void set_legacy_stream_options(LegacyStreamOptions options);
+
     /// What the 2026-07-28 streams of this transport have done.
     [[nodiscard]] StreamStats stream_stats() const;
 
@@ -321,16 +345,20 @@ class MCP_API HttpServerTransport final : public ITransport {
      * before a request is read; one that does not is closed. With ClientAuth::eRequired, a client
      * must show a certificate from one of the named client authorities.
      *
-     * @throws TlsConfigError If the options cannot be used.
-     * @throws std::logic_error If listen() has already been called or the transport is closed.
+     * While the transport listens over TLS, a call replaces the settings for the connections
+     * accepted from then on, such as to serve a renewed certificate; open connections keep theirs.
+     *
+     * @throws TlsConfigError If the options cannot be used; the settings in use stay.
+     * @throws std::logic_error If the transport is closed, or it listens over plain TCP.
      */
     void set_tls(const TlsServerOptions& options);
 
     /**
      * @brief Accept connections over TLS with a context created before; see set_tls(). A null
-     * context serves plain TCP again.
+     * context serves plain TCP again, before listen() only.
      *
-     * @throws std::logic_error If listen() has already been called or the transport is closed.
+     * @throws std::logic_error If the transport is closed, or it listens and the call would switch
+     *         between TLS and plain TCP.
      */
     void set_tls(std::shared_ptr<const TlsServerContext> context);
 
@@ -376,9 +404,9 @@ class MCP_API HttpServerTransport final : public ITransport {
      * mcp::constants::http_server::g_DEFAULT_MAX_REQUEST_BODY_BYTES. Binary content travels as base64
      * inside the JSON body, so a cap near the size of the raw content rejects it.
      *
-     * The body is read, up to this cap, before the origin and bearer token are checked, so the cap
-     * is also what one unauthenticated connection can make the transport buffer. The body is parsed
-     * as JSON only after those checks pass.
+     * The origin and bearer token are checked on the request's headers, before its body is read,
+     * so a request they refuse never has its body buffered. The body is parsed as JSON only after
+     * those checks pass.
      *
      * Configure the cap before listen() or run() starts.
      *
@@ -511,7 +539,8 @@ class MCP_API HttpServerTransport final : public ITransport {
     /**
      * @brief Send a JSON-RPC message: a response answers its pending HTTP request, and any other
      *        message goes on the session's GET stream, or on the stream of the only request
-     *        waiting when no GET opened one.
+     *        waiting when no GET opened one. Before the first GET, a message that no request
+     *        waits for is held for it.
      *
      * @param message Serialized JSON-RPC message.
      */

@@ -1,9 +1,6 @@
 Contributing
 ============
 
-Thank you for your interest in contributing to mcp-cpp-sdk! This document provides
-guidelines for contributing code, documentation, and bug reports.
-
 Development Setup
 -----------------
 
@@ -79,32 +76,33 @@ versions report findings that it does not.
 Code Formatting
 ^^^^^^^^^^^^^^^
 
-Use ``make format`` to automatically format your code with clang-format.
-
-The CI pipeline will reject PRs with formatting violations.
+``make format`` formats every file with the clang-format version pinned in
+``.pre-commit-config.yaml``, through pre-commit, which
+``python scripts/init.py --dev`` installs together with a hook that formats the
+files of each commit. CI runs the same hooks over every file, so
+``pre-commit run --all-files`` shows what it would report.
 
 Doxygen Comments
 ^^^^^^^^^^^^^^^^
 
-All public APIs must have Doxygen documentation:
+All public APIs must have Doxygen documentation. The tags say what the declaration
+does not: units, ownership, valid range, what zero or empty means, and when it throws.
 
 .. code-block:: cpp
 
    /**
-    * @brief Register a tool with the server.
+    * @brief Register a tool with a synchronous JSON handler.
     *
-    * @details Tools are callable functions exposed to MCP clients. The handler
-    * will be invoked when a client sends a CallToolRequest with matching name.
-    *
-    * @param name Tool name (must be unique)
-    * @param description Human-readable description
-    * @param input_schema JSON schema for tool parameters
-    * @param handler Callable that processes the tool request
-    *
-    * @throws std::invalid_argument if tool name is empty or already registered
+    * @param name         Unique among the server's tools.
+    * @param description  Returned to clients in tools/list.
+    * @param input_schema JSON Schema of the arguments; must declare "type": "object".
+    * @param handler      Runs for each tools/call of this tool; an exception it throws
+    *                     becomes a tool error result.
+    * @throws std::invalid_argument when a tool with the same name is already registered.
     */
-   void add_tool(std::string name, std::string description,
-                 nlohmann::json input_schema, TypeErasedHandler handler);
+   void add_tool(const std::string& name, const std::string& description,
+                 const nlohmann::json& input_schema,
+                 std::function<nlohmann::json(const nlohmann::json&)> handler);
 
 Required Doxygen tags:
 
@@ -112,7 +110,7 @@ Required Doxygen tags:
 * ``@param`` - For each parameter
 * ``@return`` - For non-void returns (or ``@returns``)
 * ``@throws`` - For exceptions that may be thrown
-* ``@details`` - Extended description (optional but recommended)
+* ``@details`` - Optional, for behaviour the brief cannot hold
 
 Testing
 -------
@@ -124,29 +122,12 @@ Writing Tests
 
 Place tests in ``test/`` directory, mirroring the library surface area:
 
-.. code-block:: bash
+.. code-block:: text
 
-   include/mcp/server/server.hpp  →  test/server/server_core_test.cpp
-   include/mcp/client/client.hpp  →  test/client/client_core_test.cpp
+   include/mcp/server/server.hpp  ->  test/server/server_core_test.cpp
+   include/mcp/client/client.hpp  ->  test/client/client_core_test.cpp
 
-Example test structure:
-
-.. code-block:: cpp
-
-   #include <mcp/core/async.hpp>
-   #include <mcp/server/server.hpp>
-   #include <gtest/gtest.h>
-
-   TEST(ServerTest, AddToolRegistersCorrectly) {
-       mcp::Server server(/* ... */);
-
-       server.add_tool("test", "A test tool", {{"type", "object"}},
-           [](const nlohmann::json&) -> mcp::Task<nlohmann::json> {
-               co_return nlohmann::json{{"result", "ok"}};
-           });
-
-       // Assertions...
-   }
+``test/server/server_core_test.cpp`` is a typical test file.
 
 The test program compiles its files a few at a time in one translation unit
 (a unity build). Put the contents of a test file in a namespace named after the
@@ -204,7 +185,8 @@ Sanitizers
 ^^^^^^^^^^
 
 CI runs the test suite under each sanitizer on pushes to ``main`` and on pull
-requests into it. The same builds run locally:
+requests into any branch, when they change the library, its tests, the examples or
+the build files. The same builds run locally:
 
 .. code-block:: bash
 
@@ -241,8 +223,10 @@ Distribution Builds
 
 The builds above use Conan's Boost. When a push to ``main`` changes the source
 or the packaging, CI also builds the Homebrew formula, the Windows payload and
-the native ``.deb`` and ``.rpm`` packages. Pull requests skip these builds;
-running the CI workflow by hand on a branch includes them. The native packages
+the native ``.deb`` and ``.rpm`` packages. A pull request builds a package only
+when it changes that package's own inputs, such as its packaging files, and not
+for the source and build files every package builds; running the CI workflow by
+hand on a branch builds them all. The native packages
 cover every x86_64 release route, built exactly as a release does: inside the
 locked release builder images (``release/native-builders/lock.json``),
 with each distribution's compiler, Boost, Python and packaging flags, from
@@ -264,6 +248,37 @@ CMake, CTest and the release tooling's tests in one image:
    # Cap the container on a workstation
    python scripts/distro_build.py el-9-x86_64 --jobs 4 --docker-arg=--memory=12g
 
+Which CI Jobs Run
+^^^^^^^^^^^^^^^^^
+
+Each job of ``.github/workflows/ci.yml`` runs only when a file it reads changed;
+``scripts/ci_changes.py`` lists those files per job. A skipped job passes, and
+the ``CI result`` check, the one check ``main`` requires, fails when any job that
+ran fails. Besides the build, lint and package jobs, the CI workflow calls three
+reusable workflows, so a failure in one of them blocks a merge:
+
+* ``conformance.yml`` runs the pinned official conformance runner against the
+  conformance fixtures (``npm ci --ignore-scripts --prefix conformance/runner``,
+  then ``bash conformance/run.sh``). The runner version and its dependencies
+  come from ``conformance/runner/package-lock.json``.
+* ``conformance-guards.yml`` runs the repository guard scripts and their tests.
+* ``docs-build.yml`` checks the feature matrix and builds the Doxygen and Sphinx
+  documentation. A change to ``docs/``, ``examples/`` or ``include/`` runs it.
+  ``docs.yml`` calls the same workflow on ``main`` and deploys the site.
+
+``conformance-alpha.yml`` is separate and advisory: it runs the alpha channel of
+the runner, installed from ``conformance/runner-alpha/package-lock.json``, for
+the requirement sets ``2026-07-28`` and ``2025-11-25`` against
+``conformance/expected-failures-alpha.yml``. Its job cannot fail the workflow and
+no other job waits for it.
+
+Every workflow named here except ``docs-build.yml`` also runs by hand on any
+branch. A manual run of ``docs.yml`` deploys the site only from ``main``.
+
+When a job starts reading a file that its patterns in ``scripts/ci_changes.py``
+do not match, add the file there. ``scripts/test_ci_changes.py`` fails when a
+tracked file matches neither a job nor the list of files that no job reads.
+
 Pull Request Process
 --------------------
 
@@ -274,7 +289,7 @@ Fork the repository and create a feature branch:
 
 .. code-block:: bash
 
-   git checkout -b feature/my-awesome-feature
+   git checkout -b fix/client-timeout
 
 Use descriptive branch names:
 
@@ -301,9 +316,9 @@ Write clear, atomic commit messages:
 .. code-block:: bash
 
    # Good commit messages
-   git commit -m "feat: Add WebSocket compression support"
-   git commit -m "fix: Fix client timeout handling for large responses"
-   git commit -m "docs: Update architecture.rst with transport details"
+   git commit -m "feat: add WebSocket compression support"
+   git commit -m "fix: time out requests whose response never arrives"
+   git commit -m "docs: describe the transports in architecture.rst"
 
    # Bad commit messages
    git commit -m "fix bug"
@@ -312,7 +327,7 @@ Write clear, atomic commit messages:
 
 Follow these guidelines:
 
-* First line: Use conventional commit format, imperative mood, <80 chars (e.g., "feat: Add X", "fix: Fix Y")
+* First line: Use conventional commit format, imperative mood, <80 chars (e.g., "feat: add X", "fix: handle Y")
 * Body: Explain **why**, not **what** (code shows what)
 * Reference issues: "Fixes #123" or "Relates to #456"
 
@@ -321,41 +336,13 @@ Follow these guidelines:
 
 .. code-block:: bash
 
-   git push origin feature/my-awesome-feature
+   git push origin fix/client-timeout
 
-Then create a pull request on GitHub with:
+Then open a pull request on GitHub and fill in its template.
 
-* **Title**: Clear, descriptive summary
-* **Description**: What, why, and how
-* **Tests**: Describe test coverage
-* **Breaking changes**: Call out any API changes
-
-PR Template
-^^^^^^^^^^^
-
-.. code-block:: markdown
-
-   ## Summary
-   Brief description of the change.
-
-   ## Motivation
-   Why is this change needed? What problem does it solve?
-
-   ## Changes
-   - Bullet list of changes
-   - Include any API modifications
-   - Note breaking changes
-
-   ## Testing
-   - Unit tests added: [Yes/No]
-   - Integration tests added: [Yes/No]
-   - Manual testing performed: [Yes/No]
-
-   ## Documentation
-   - Doxygen comments updated: [Yes/No]
-   - User documentation (RST) updated: [Yes/No]
-
-   Fixes #123
+Until your first pull request is merged, keep one pull request open at a time.
+Do not open many pull requests or issues in a short time: batches of automated
+submissions are closed.
 
 5. Code Review
 ^^^^^^^^^^^^^^
@@ -367,17 +354,13 @@ Maintainers will review your PR. Be prepared to:
 * Add additional tests
 * Update documentation
 
-All PRs require:
-
-* Passing CI checks (build, tests, format)
-* At least one approving review
-* No unresolved comments
+A pull request into ``main`` needs the ``CI result`` check to pass and one
+approving review given after its last push.
 
 6. Merge
 ^^^^^^^^
 
-Once approved, a maintainer will merge your PR. The project uses squash merging
-to keep the main branch history clean.
+Once approved, a maintainer merges your pull request.
 
 Changelog
 ---------
@@ -396,35 +379,8 @@ written for the last release needs a change to compile.
 Reporting Bugs
 --------------
 
-Use GitHub Issues to report bugs. Include:
-
-* **Environment**: OS, compiler version, Boost version
-* **Steps to reproduce**: Minimal example code
-* **Expected behavior**: What should happen
-* **Actual behavior**: What actually happens
-* **Stack trace**: If applicable (crashes, exceptions)
-
-Example bug report:
-
-.. code-block:: markdown
-
-   **Environment**
-   - OS: Ubuntu 22.04
-   - Compiler: GCC 11.3
-   - Boost: 1.80
-   - SDK Version: 0.1.0
-
-   **Steps to Reproduce**
-   ```cpp
-   mcp::Client client(transport, executor);
-   co_await client.call_tool("nonexistent", nlohmann::json::object());  // Hangs forever
-   ```
-
-   **Expected**: Exception thrown or timeout
-   **Actual**: Hangs indefinitely
-
-   **Stack Trace**
-   (gdb output if available)
+Use the `bug report form <https://github.com/yurirocha15/mcp-cpp-sdk/issues/new?template=bug_report.yml>`_.
+Report a security vulnerability privately, as ``SECURITY.md`` describes.
 
 .. _known-issues:
 
@@ -583,21 +539,4 @@ compile the same code correctly.
 Feature Requests
 ----------------
 
-Feature requests are welcome! Use GitHub Issues with the "enhancement" label.
-
-Include:
-
-* **Use case**: Why do you need this feature?
-* **Proposed API**: What should the API look like?
-* **Alternatives considered**: Other approaches you evaluated
-* **Breaking changes**: Would this break existing code?
-
-Community Guidelines
---------------------
-
-* Be respectful and inclusive
-* Provide constructive feedback
-* Help newcomers get started
-* Celebrate contributions from others
-
-Thank you for contributing to mcp-cpp-sdk!
+Use the `feature request form <https://github.com/yurirocha15/mcp-cpp-sdk/issues/new?template=feature_request.yml>`_.

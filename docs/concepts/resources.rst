@@ -92,10 +92,33 @@ For more complex resources, you can use the structured protocol types:
    :linenos:
    :caption: Example of a structured static resource registration.
 
+Binary Resources
+----------------
+
+A resource whose content is not text returns a ``BlobResourceContents``. Its
+``blob`` is the base64-encoded bytes, which the handler supplies, and its
+``mimeType`` says what they are:
+
+.. literalinclude:: ../../examples/features/rich_content.cpp
+   :language: cpp
+   :start-after: docs-begin: binary-resource
+   :end-before: docs-end: binary-resource
+   :dedent: 4
+
+A client tells the two kinds of contents apart by the alternative of
+``ReadResourceResult::contents`` that each entry holds. The call is
+``client.sync().read_resource()`` in sync mode:
+
+.. literalinclude:: ../../examples/features/rich_content.cpp
+   :language: cpp
+   :start-after: docs-begin: binary-resource-client
+   :end-before: docs-end: binary-resource-client
+   :dedent: 4
+
 Resource Templates
 ------------------
 
-Resource templates let one handler serve a family of URIs. The current matcher
+Resource templates let one handler serve a family of URIs. The matcher
 supports the common RFC 6570 expression forms for routing, but it is not a full
 RFC 6570 expansion or variable-extraction engine. The handler receives the full
 requested URI and can parse or validate application-specific segments itself.
@@ -120,9 +143,6 @@ requested URI and can parse or validate application-specific segments itself.
            return result;
        });
 
-Templates are particularly useful when you have a large or open-ended set of
-resources that share the same schema or purpose.
-
 Dynamic Resources
 -----------------
 
@@ -143,32 +163,32 @@ Resource Subscriptions
 ----------------------
 
 Clients can subscribe to resources to receive notifications when their content
-changes. This is essential for live data like logs, telemetry, or collaborative
-documents.
+changes.
 
 The server can track these subscriptions and perform actions (like starting a
 polling loop or opening a file watch) when a client expresses interest.
 
 .. literalinclude:: ../../examples/features/legacy_protocols.cpp
    :language: cpp
-   :start-after: auto unsubscribed = std::make_shared<std::vector<std::string>>();
-   :end-before: auto transport = start_server(server, executor);
+   :start-after: docs-begin: legacy-subscription-callbacks
+   :end-before: docs-end: legacy-subscription-callbacks
    :dedent: 4
    :linenos:
    :caption: Handling resource subscriptions and unsubscriptions.
 
-For more details on subscriptions and the notifications they deliver, see :doc:`subscriptions`.
+See :doc:`subscriptions` for the notifications they deliver.
 
 Resource Change Notifications
 -----------------------------
 
 When a resource's content changes, call ``notify_resource_updated`` on the
-``Server`` instance for the relevant session. The method sends only when that
-session subscribed to the exact URI, with ``resources/subscribe`` in a session
-of an older revision or in the filter of a ``subscriptions/listen`` stream in a
-2026-07-28 session (see :doc:`subscriptions`). In a multi-session deployment, the
-application is responsible for invoking the notification on each relevant
-per-session server instance.
+``Server``. It sends only to the clients that subscribed to the exact URI, with
+``resources/subscribe`` in a session of an older revision or in the filter of a
+``subscriptions/listen`` stream (see :doc:`subscriptions`). A ``Server`` served
+by ``run_http()``, or given to a ``StreamableHttpSessionManager``, reaches all of
+its sessions with one call. A manager built from a server factory serves each
+session of an older revision with a ``Server`` of its own, so the application
+calls the method on each of them and on the manager's ``modern_server()``.
 
 .. code-block:: cpp
 

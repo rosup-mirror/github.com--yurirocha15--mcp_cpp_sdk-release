@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>mcp_cpp_sdk</name>
-  <version>0.4.0</version>
+  <version>0.5.0</version>
   <description>A C++20 SDK for the Model Context Protocol (MCP): servers that give LLM applications tools, resources and prompts, and clients that use them.</description>
   <maintainer email="yuri@yurirocha.com">Yuri Rocha</maintainer>
   <license>Apache-2.0</license>
@@ -18,6 +18,7 @@
   <depend>nlohmann-json-dev</depend>
 
   <test_depend>gtest</test_depend>
+  <test_depend>python3</test_depend>
 
   <export>
     <build_type>cmake</build_type>

@@ -1,7 +1,7 @@
 Notifications and Subscriptions
 ===============================
 
-Notifications and subscriptions enable real-time communication between MCP servers and clients. While the standard request-response cycle is suitable for most interactions, notifications allow either side to push updates asynchronously, and subscriptions specifically allow clients to stay informed about changes to resources.
+Notifications let either side push updates asynchronously. Subscriptions let a client stay informed about changes to resources.
 
 Subscriptions Overview
 ----------------------
@@ -9,11 +9,6 @@ Subscriptions Overview
 A client can ask a server to push two kinds of notification: that a list of
 tools, prompts or resources changed, and that a resource it is interested in
 changed.
-
-Key benefits include:
-- Reduced latency for data updates.
-- Lower overhead compared to polling.
-- Real-time synchronization for telemetry, logs, or shared state.
 
 How a client asks depends on the protocol revision of the session:
 
@@ -135,7 +130,10 @@ notification. A stream stays open until the client cancels it or closes the
 connection. ``Server::close_subscriptions()`` ends every open stream, and
 ``Server::subscription_count()`` counts them. The ``on_subscribe()`` and
 ``on_unsubscribe()`` callbacks below belong to ``resources/subscribe`` and do
-not run for ``subscriptions/listen``.
+not run for ``subscriptions/listen``. ``Server::on_listen()`` registers a
+callback that receives a ``ListenEvent`` when a stream opens, with what the
+server honors, and again when it closes. An exception it throws when a stream
+opens answers the request with an error, and no stream opens.
 
 Which transports carry the stream:
 
@@ -157,20 +155,34 @@ a resource URI with the ``resources/subscribe`` request to indicate interest in
 updates whenever that resource changes. A 2026-07-28 session has no such
 request; it lists the URIs in a ``subscriptions/listen`` filter instead.
 
+``Client::subscribe_resource()`` and ``Client::unsubscribe_resource()`` send the
+two requests, and ``client.sync()`` has blocking forms of both. In a 2026-07-28
+session they throw ``McpError`` with ``g_METHOD_NOT_FOUND`` without sending
+anything.
+
 Server-side Subscription Callbacks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Servers can track when clients subscribe to or unsubscribe from resources. This is useful for managing underlying data sources, such as opening a database connection or starting a hardware sensor only when active subscribers exist.
 
-You can register subscription handlers using ``on_subscribe()`` and ``on_unsubscribe()``:
+``on_subscribe()`` and ``on_unsubscribe()`` register callbacks that receive the
+request's ``Context`` and the URI; ``ctx.session_key()`` names the session that
+sent the request. ``on_subscribe()`` runs before the subscription is recorded,
+and an exception it throws refuses it: a ``RequestError`` answers the request
+with its own code, message and data. ``on_unsubscribe()`` runs for every
+``resources/unsubscribe``, whether or not the session held the subscription.
+
+A session's subscriptions end with the session. ``on_session_end()`` registers a
+callback that receives the session key once the session has ended, however it
+ended, so that state kept per session can be dropped:
 
 .. literalinclude:: ../../examples/features/legacy_protocols.cpp
    :language: cpp
-   :start-after: auto unsubscribed = std::make_shared<std::vector<std::string>>();
-   :end-before: auto transport = start_server(server, executor);
+   :start-after: docs-begin: legacy-subscription-callbacks
+   :end-before: docs-end: legacy-subscription-callbacks
    :dedent: 4
    :linenos:
-   :caption: Registering subscription callbacks on the server.
+   :caption: Keeping subscriptions per session on the server.
 
 Resource Change Notifications
 -----------------------------
@@ -217,7 +229,7 @@ a notification method name to a callback function.
 
 .. literalinclude:: ../../examples/features/legacy_protocols.cpp
    :language: cpp
-   :start-after: server->on_unsubscribe([unsubscribed](const std::string& uri) { unsubscribed->push_back(uri); });
+   :start-after: docs-end: legacy-subscription-callbacks
    :end-before: client.on_notification("notifications/tools/list_changed"
    :dedent: 4
    :linenos:
@@ -226,7 +238,7 @@ a notification method name to a callback function.
 Architecture of Notifications
 -----------------------------
 
-Notifications in MCP are one-way messages that do not expect a response. This makes them ideal for high-frequency updates or background events where the overhead of a full request-response cycle would be prohibitive.
+Notifications in MCP are one-way messages that do not expect a response.
 
 - **Methods**: Notification methods are prefixed with ``notifications/``.
 - **Parameters**: Notifications can carry arbitrary JSON parameters.
@@ -238,7 +250,7 @@ Subscription State Management
 While the `mcp-cpp-sdk` handles the underlying message routing, the server application is responsible for managing the logic associated with subscriptions.
 
 - **Persistence**: Subscriptions are typically session-based and do not persist across reconnections unless re-established by the client.
-- **Scalability**: When notifying thousands of clients, consider the performance impact of JSON serialization. The SDK optimizes this where possible by reusing serialized buffers.
+- **Scalability**: When notifying thousands of clients, consider the performance impact of JSON serialization.
 
 Example Walkthrough
 -------------------
@@ -268,18 +280,23 @@ Advanced Notification Patterns
 Custom Notifications
 ~~~~~~~~~~~~~~~~~~~~
 
-While MCP defines several standard notification methods, you can also send custom notifications using the underlying protocol layer if your client and server agree on the method names. However, for most resource-related needs, the standard ``updated`` and ``list_changed`` methods are preferred.
+``Server::notify()``, or ``server.sync().notify()`` from a thread of the
+application, sends a notification of any other method, such as one that an
+extension defines, to every session of protocol revision 2025-11-25 or earlier.
+A 2026-07-28 client receives only what its ``subscriptions/listen`` stream asked
+for, so it gets none of them. ``notify()`` refuses the notifications the server
+addresses itself, such as the list-changed and resource-updated notifications,
+which go through the methods above, and progress, log and elicitation
+notifications, which belong to one request or session.
 
 Throttling and Debouncing
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
 For rapidly changing resources, it is recommended to throttle or debounce notifications on the server side to avoid overwhelming the client. For example, if a log file is being updated multiple times per millisecond, sending a single notification every 100ms is often more efficient.
 
-For a complete working example, see ``examples/features/notifications_subscriptions.cpp`` in the source tree.
-
 See Also
 --------
 
-- :doc:`resources`: Deep dive into how resources work.
+- :doc:`resources`: Registering, reading and updating resources.
 - :doc:`context`: Using the request context for logging and progress.
 - :doc:`transports`: How notifications are carried over different transport layers.

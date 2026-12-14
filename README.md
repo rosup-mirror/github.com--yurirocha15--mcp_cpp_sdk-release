@@ -3,12 +3,11 @@
 A C++20 SDK for the [Model Context Protocol](https://modelcontextprotocol.io) (MCP). Build servers that give LLM applications tools, resources and prompts, and clients that use them.
 
 [![Release](https://img.shields.io/github/v/release/yurirocha15/mcp-cpp-sdk)](https://github.com/yurirocha15/mcp-cpp-sdk/releases/latest)
-[![Docs](https://img.shields.io/badge/docs-online-blue.svg)](https://www.yurirocha.com/mcp-cpp-sdk/)
+[![Docs](https://img.shields.io/badge/docs-online-blue.svg)](https://mcp-cpp-sdk.yurirocha.com/)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://isocpp.org/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Build Status](https://github.com/yurirocha15/mcp-cpp-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/yurirocha15/mcp-cpp-sdk/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/yurirocha15/mcp-cpp-sdk/graph/badge.svg)](https://app.codecov.io/gh/yurirocha15/mcp-cpp-sdk)
-[![Conformance baseline](https://github.com/yurirocha15/mcp-cpp-sdk/actions/workflows/conformance.yml/badge.svg)](https://github.com/yurirocha15/mcp-cpp-sdk/actions/workflows/conformance.yml)
 
 ## Why mcp-cpp-sdk?
 
@@ -17,7 +16,7 @@ A C++20 SDK for the [Model Context Protocol](https://modelcontextprotocol.io) (M
 - **Three transports**: Stdio, WebSocket and Streamable HTTP.
 - **Protocol revisions**: A `Server` serves revision `2026-07-28` alongside `2025-11-25` and earlier on the same transport. A `Client` detects which one the server speaks when it connects.
 - **Tested against the spec**: The official MCP conformance suites run in CI against protocol `2025-11-25`, and [known gaps](conformance/expected-failures.yml) are listed. A separate job reports the alpha runner's `2026-07-28` scenarios without gating. This is not an official SDK tier rating.
-- **Fast**: Throughput and latency on par with the official Rust SDK in our [benchmark](benchmark/RESULTS.md).
+- **Fast**: At full load in our [benchmark](benchmark/RESULTS.md), it serves more requests per second than the official Rust SDK with lower p99 latency, and with coroutine handlers it uses less memory.
 
 ## Quick Start
 
@@ -25,15 +24,16 @@ A C++20 SDK for the [Model Context Protocol](https://modelcontextprotocol.io) (M
 
 | Platform | How |
 |---|---|
-| Ubuntu 22.04 / 24.04 / 26.04, Debian 12 / 13 | [APT repository](https://www.yurirocha.com/mcp-cpp-sdk/installation.html#apt-deb) |
-| Fedora 43 / 44, Enterprise Linux 9 / 10 | [RPM repository](https://www.yurirocha.com/mcp-cpp-sdk/installation.html#rpm) |
-| Arch Linux | AUR package [`mcp-cpp-sdk`](https://aur.archlinux.org/packages/mcp-cpp-sdk) |
-| macOS / Linux | `brew install yurirocha15/mcp-cpp-sdk/mcp-cpp-sdk` |
-| Windows x64 | SDK zip from the [latest release](https://github.com/yurirocha15/mcp-cpp-sdk/releases/latest) |
+| Ubuntu 22.04 / 24.04 / 26.04, Debian 12 / 13 | [APT repository](https://mcp-cpp-sdk.yurirocha.com/installation/ubuntu-debian.html) |
+| Fedora 43 / 44 | [RPM repository](https://mcp-cpp-sdk.yurirocha.com/installation/fedora.html) |
+| AlmaLinux, Rocky Linux, RHEL 9 / 10 | [RPM repository](https://mcp-cpp-sdk.yurirocha.com/installation/enterprise-linux.html) |
+| Arch Linux | AUR package [`mcp-cpp-sdk`](https://mcp-cpp-sdk.yurirocha.com/installation/arch.html) |
+| macOS (Apple silicon) / Linux | `brew install yurirocha15/mcp-cpp-sdk/mcp-cpp-sdk` |
+| Windows x64 | [`choco install mcp-cpp-sdk`](https://mcp-cpp-sdk.yurirocha.com/installation/windows.html) |
 | Any platform | CMake `FetchContent`, below |
 
-The [installation guide](https://www.yurirocha.com/mcp-cpp-sdk/installation.html)
-has the full commands and the CMake and package names.
+The [installation guide](https://mcp-cpp-sdk.yurirocha.com/installation.html)
+has the full commands.
 
 Before 1.0, releases are not binary compatible with each other, so rebuild your
 project when you change versions.
@@ -45,7 +45,7 @@ include(FetchContent)
 FetchContent_Declare(
     mcp-cpp-sdk
     GIT_REPOSITORY https://github.com/yurirocha15/mcp-cpp-sdk.git
-    GIT_TAG v0.4.0
+    GIT_TAG v0.5.0
 )
 # Skip the SDK's own tests, examples and docs.
 set(BUILD_TESTING OFF)
@@ -100,8 +100,8 @@ int main(int argc, char** argv) {
 `./greeter-client ./greeter` prints `Hello, Ada!`.
 
 Both programs use the blocking API. The
-[getting-started guide](https://www.yurirocha.com/mcp-cpp-sdk/getting-started.html) explains
-them, and [Async Servers and Clients](https://www.yurirocha.com/mcp-cpp-sdk/guides/async-mode.html)
+[getting-started guide](https://mcp-cpp-sdk.yurirocha.com/getting-started.html) explains
+them, and [Async Servers and Clients](https://mcp-cpp-sdk.yurirocha.com/guides/async-mode.html)
 covers the coroutine API.
 
 ## Usage Highlights
@@ -110,7 +110,7 @@ covers the coroutine API.
 
 In async mode the program runs the event loop, an `mcp::Runtime`, and handlers and client calls
 are coroutines that return `mcp::Task` (see
-[Async Servers and Clients](https://www.yurirocha.com/mcp-cpp-sdk/guides/async-mode.html)). The
+[Async Servers and Clients](https://mcp-cpp-sdk.yurirocha.com/guides/async-mode.html)). The
 greeter in async mode:
 
 ```cpp
@@ -176,15 +176,18 @@ and a handler whose input and output are serializable protocol types. See the
 [stdio server example](examples/servers/stdio/server_stdio.cpp) for complete,
 compiled registrations.
 
-### Server Context (Logging & Progress)
+### Server Context (Progress & Cancellation)
 
-A handler that takes the request's `Context` logs to the client and reports progress:
+A handler that takes the request's `Context` reports progress and sees when the client cancels
+the request:
 
 ```cpp
 server.add_tool<nlohmann::json, nlohmann::json>("long_task", "A task with progress", schema,
     [](mcp::Context& ctx, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
-        co_await ctx.log_info("Starting work...");
         co_await ctx.report_progress(50, 100);
+        if (ctx.is_cancelled()) {
+            co_return nlohmann::json{{"status", "cancelled"}};
+        }
         co_return nlohmann::json{{"status", "done"}};
     });
 ```
@@ -193,7 +196,7 @@ server.add_tool<nlohmann::json, nlohmann::json>("long_task", "A task with progre
 
 `run_http()` serves any number of clients over Streamable HTTP until SIGINT or SIGTERM. A
 callback it takes configures the endpoint before it listens, such as its allowed origins and
-bearer token validation (see [Transports](https://www.yurirocha.com/mcp-cpp-sdk/concepts/transports.html)):
+bearer token validation (see [Transports](https://mcp-cpp-sdk.yurirocha.com/concepts/transports.html)):
 
 ```cpp
 server.run_http("127.0.0.1", 8080);
@@ -210,7 +213,7 @@ client.sync().connect("my-client", "1.0.0");
 
 A handler can ask the user, through the client, to fill in a form. The client answers with the
 handler it registers with `on_elicitation()` (see
-[Elicitation](https://www.yurirocha.com/mcp-cpp-sdk/concepts/elicitation.html)):
+[Elicitation](https://mcp-cpp-sdk.yurirocha.com/concepts/elicitation.html)):
 
 ```cpp
 mcp::ElicitRequestFormParams form;
@@ -227,7 +230,7 @@ if (answer.action == mcp::ElicitAction::eAccept && answer.content) {
 
 Under protocol revision 2026-07-28, a tool call can become a task: the server answers at once
 with a handle, runs the tool apart from the request, and keeps its result for the client to
-fetch (see [Tasks](https://www.yurirocha.com/mcp-cpp-sdk/concepts/tasks.html)):
+fetch (see [Tasks](https://mcp-cpp-sdk.yurirocha.com/concepts/tasks.html)):
 
 ```cpp
 // Server
@@ -245,7 +248,7 @@ if (auto* task = std::get_if<mcp::TaskHandle>(&started)) {
 
 Middleware wraps each request that an application handler answers, such as `tools/call` and
 `resources/read`, in the order it is registered (see
-[Middleware](https://www.yurirocha.com/mcp-cpp-sdk/concepts/middleware.html)):
+[Middleware](https://mcp-cpp-sdk.yurirocha.com/concepts/middleware.html)):
 
 ```cpp
 server.use([](mcp::Context& ctx, const nlohmann::json& params,
@@ -257,13 +260,14 @@ server.use([](mcp::Context& ctx, const nlohmann::json& params,
 
 ## Documentation
 
-Guides, API reference and integration details are on the **[documentation site](https://www.yurirocha.com/mcp-cpp-sdk)**.
+Guides, API reference and integration details are on the [documentation site](https://mcp-cpp-sdk.yurirocha.com/).
 
-- **[Getting Started](https://www.yurirocha.com/mcp-cpp-sdk/getting-started.html)**: Detailed installation and build instructions.
-- **[Core Concepts](https://www.yurirocha.com/mcp-cpp-sdk/concepts/index.html)**: Deep dive into Tools, Resources, and Transports.
-- **[Guides](https://www.yurirocha.com/mcp-cpp-sdk/guides/index.html)**: Async servers and clients, converting sync programs, testing, error handling and deployment.
-- **[Client App Integrations](https://www.yurirocha.com/mcp-cpp-sdk/integrations/client-apps.html)**: How to connect your server to Claude, IDEs, and the MCP Inspector.
-- **[Examples](https://www.yurirocha.com/mcp-cpp-sdk/examples.html)**: Walkthrough of included example applications.
+- **[Getting Started](https://mcp-cpp-sdk.yurirocha.com/getting-started.html)**: A first server and client.
+- **[Installation](https://mcp-cpp-sdk.yurirocha.com/installation.html)**: Packages for each platform, and builds from source.
+- **[Core Concepts](https://mcp-cpp-sdk.yurirocha.com/concepts/index.html)**: Tools, Resources, and Transports.
+- **[Guides](https://mcp-cpp-sdk.yurirocha.com/guides/index.html)**: Async servers and clients, converting sync programs, testing, error handling and deployment.
+- **[Client App Integrations](https://mcp-cpp-sdk.yurirocha.com/integrations/client-apps.html)**: How to connect your server to MCP clients and test it with the MCP Inspector.
+- **[Examples](https://mcp-cpp-sdk.yurirocha.com/examples.html)**: Walkthrough of included example applications.
 
 ## Compiler Notes
 
@@ -271,8 +275,8 @@ Guides, API reference and integration details are on the **[documentation site](
 
 GCC 12 and GCC 13 crash with an internal compiler error when a `co_await`
 expression contains an initializer list with non-trivial elements. GCC 13 is the
-default compiler on Ubuntu 24.04, so this is easy to hit. Build the value into a
-named variable first:
+default compiler on Ubuntu 24.04, so the default toolchain there is affected.
+Build the value into a named variable first:
 
 ```cpp
 // Crashes GCC 12 and GCC 13
@@ -304,14 +308,12 @@ co_await client.connect(client_info, capabilities);
 ```
 
 The contributing guide's
-[Known Issues](https://www.yurirocha.com/mcp-cpp-sdk/contributing.html#known-issues)
+[Known Issues](https://mcp-cpp-sdk.yurirocha.com/contributing.html#known-issues)
 section has the full list of affected code for both compiler bugs.
 
 ---
 
 ## For Developers
-
-This section is for contributors and developers wanting to build, test, and contribute to `mcp-cpp-sdk` itself.
 
 ### Building from Source
 
@@ -341,13 +343,13 @@ python scripts/build.py --examples --test
 
 ### Code Quality & Standards
 
-- **Formatting**: `make format` (requires `clang-format`)
+- **Formatting**: `make format` (requires `pre-commit`, which `python scripts/init.py --dev` installs)
 - **Linting**: `make lint` (requires `clang-tidy`)
 - **Testing**: We use GoogleTest for all unit and integration tests.
 
 ### Contributing
 
-Please see the [CONTRIBUTING guide](docs/contributing.rst) for the full process.
+See the [CONTRIBUTING guide](docs/contributing.rst) for the full process.
 
 Project policies: [maintenance](MAINTENANCE.md), [dependencies](DEPENDENCY_POLICY.md),
 [versioning](VERSIONING.md), [security](SECURITY.md) and the [roadmap](ROADMAP.md).
@@ -360,10 +362,7 @@ Apache License 2.0 - see [LICENSE](LICENSE) for details.
 
 [![OSS hosting by Cloudsmith](https://img.shields.io/badge/OSS%20hosting%20by-cloudsmith-blue?logo=cloudsmith&style=flat-square)](https://cloudsmith.com)
 
-Package repository hosting is graciously provided by [Cloudsmith](https://cloudsmith.com).
-Cloudsmith is the only fully hosted, cloud-native, universal package management solution that
-enables your organization to create, store and share packages in any format, to any place, with total
-confidence.
+[Cloudsmith](https://cloudsmith.com) hosts the package repositories.
 
 ## Acknowledgements
 

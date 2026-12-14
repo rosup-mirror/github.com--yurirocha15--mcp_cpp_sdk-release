@@ -442,10 +442,6 @@ mcp::Task<int> failure_code(Make make) {
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// Headers of a modern request
-// ---------------------------------------------------------------------------
-
 TEST(HttpClientModern, HeadersExactPerSpecTable) {
     asio::io_context io;
     RawServer raw(
@@ -611,18 +607,21 @@ TEST(HttpClientModern, Base64NameAndParam) {
     }
 }
 
-// A bearer token over plain http:// to another host is readable on the path: the transport warns
-// once, before its first request leaves. A loopback server gets no warning.
-TEST(HttpClientModern, WarnsOnceAboutBearerTokensOverPlainHttpToAnotherHost) {
+// A bearer token or an Authorization header over plain http:// to another host is readable on the
+// path: the transport warns once, before its first request leaves. A loopback server gets no
+// warning.
+TEST(HttpClientModern, WarnsOnceAboutAuthorizationOverPlainHttpToAnotherHost) {
     asio::io_context io;
-    const auto warnings_for = [&io](const std::string& url, bool with_token) {
+    const auto warnings_for = [&io](const std::string& url, bool with_token,
+                                    std::map<std::string, std::string> headers = {}) {
         std::vector<std::string> warnings;
         auto transport = make_transport(io, url);
         transport->set_warning_handler(
-            [&warnings](const std::string& text) { warnings.push_back(text); });
+            [&warnings](std::string_view text) { warnings.emplace_back(text); });
         if (with_token) {
             transport->set_bearer_token_provider([] { return std::string("secret"); });
         }
+        transport->set_custom_headers(std::move(headers));
         // The provider is read where a request starts, so creating the task is enough; nothing is
         // sent, as the task never runs.
         {
@@ -641,6 +640,10 @@ TEST(HttpClientModern, WarnsOnceAboutBearerTokensOverPlainHttpToAnotherHost) {
     EXPECT_EQ(remote[0].find("secret"), std::string::npos) << remote[0];
 
     EXPECT_TRUE(warnings_for("http://mcp.example.test/mcp", false).empty());
+    EXPECT_EQ(warnings_for("http://mcp.example.test/mcp", false, {{"Authorization", "Basic c2VjcmV0"}})
+                  .size(),
+              1U);
+    EXPECT_TRUE(warnings_for("http://mcp.example.test/mcp", false, {{"X-Api-Key", "secret"}}).empty());
     EXPECT_TRUE(warnings_for("http://localhost:8080/mcp", true).empty());
     EXPECT_TRUE(warnings_for("http://127.0.0.1:8080/mcp", true).empty());
     EXPECT_TRUE(warnings_for("http://[::1]:8080/mcp", true).empty());
@@ -665,7 +668,7 @@ TEST(HttpClientModern, InvalidXMcpHeaderToolsExcluded) {
     RawServer raw(io, [&](const Recorded& request) { return modern_reply(request, tools); });
     auto transport = make_transport(io, raw.url());
     std::vector<std::string> warnings;
-    transport->set_warning_handler([&warnings](const std::string& text) { warnings.push_back(text); });
+    transport->set_warning_handler([&warnings](std::string_view text) { warnings.emplace_back(text); });
     mcp::Client client(transport, io.get_executor(), modern_options());
 
     std::vector<std::string> listed;
@@ -796,6 +799,48 @@ TEST(HttpClientModern, HeaderMismatchRefreshThenRetry) {
         return modern_reply(request, json::array({route_tool()}));
     });
     auto transport = make_transport(io, raw.url());
+    transport->set_custom_headers({{"X-Api-Key", "key"}});
+    mcp::Client client(transport, io.get_executor(), modern_options());
+
+    std::string text;
+    run_guarded(io, raw, [&]() -> mcp::Task<void> {
+        co_await client.connect("headers", "1.0");
+        json arguments = {{"region", "eu"}, {"count", 3}};
+        const auto result = co_await client.call_tool("route", arguments);
+        text = std::get<mcp::TextContent>(result.content.at(0)).text;
+        client.close();
+    });
+
+    EXPECT_EQ(text, "ok");
+    EXPECT_EQ(raw.rpc_methods(),
+              (std::vector<std::string>{"server/discover", "tools/call", "tools/list", "tools/call"}));
+    ASSERT_EQ(raw.requests.size(), 4u);
+    EXPECT_FALSE(raw.requests[1].header("Mcp-Param-Region").has_value());
+    EXPECT_EQ(raw.requests[3].header("Mcp-Param-Region"), "eu");
+    EXPECT_EQ(raw.requests[3].header("Mcp-Param-Count"), "3");
+    // The retry is the same request.
+    EXPECT_EQ(raw.requests[1].body, raw.requests[3].body);
+    // The tools/list of the refresh carries the application's headers too.
+    for (std::size_t index = 0; index < raw.requests.size(); ++index) {
+        EXPECT_EQ(raw.requests[index].header("X-Api-Key"), "key") << index;
+    }
+}
+
+TEST(HttpClientModern, HeaderMismatchWithAnEscapedKeyIsRetriedToo) {
+    asio::io_context io;
+    RawServer raw(io, [](const Recorded& request) {
+        const auto message = request.parsed();
+        if (message.value("method", "") == "tools/call" && !request.header("Mcp-Param-Region")) {
+            // The key `error`, spelled with an escape.
+            auto reply = json_reply(rpc_error(message, mcp::constants::jsonrpc::g_HEADER_MISMATCH,
+                                              "Missing Mcp-Param-Region header"),
+                                    400);
+            reply.body.replace(reply.body.find("\"error\""), 7, R"("\u0065rror")");
+            return reply;
+        }
+        return modern_reply(request, json::array({route_tool()}));
+    });
+    auto transport = make_transport(io, raw.url());
     mcp::Client client(transport, io.get_executor(), modern_options());
 
     std::string text;
@@ -846,9 +891,34 @@ TEST(HttpClientModern, HeaderMismatchIsRetriedOnlyOnce) {
               (std::vector<std::string>{"server/discover", "tools/call", "tools/list", "tools/call"}));
 }
 
-// ---------------------------------------------------------------------------
-// Auto detection over HTTP
-// ---------------------------------------------------------------------------
+// The specification answers a header mismatch with 400. A -32020 error a server answers with 200
+// reaches the caller as it is: the client neither lists the tools again nor retries.
+TEST(HttpClientModern, HeaderMismatchAnsweredWith200IsNotRetried) {
+    asio::io_context io;
+    RawServer raw(io, [](const Recorded& request) {
+        const auto message = request.parsed();
+        if (message.value("method", "") == "tools/call") {
+            return json_reply(
+                rpc_error(message, mcp::constants::jsonrpc::g_HEADER_MISMATCH, "Header mismatch"), 200);
+        }
+        return modern_reply(request, json::array({route_tool()}));
+    });
+    auto transport = make_transport(io, raw.url());
+    mcp::Client client(transport, io.get_executor(), modern_options());
+
+    int code = 0;
+    run_guarded(io, raw, [&]() -> mcp::Task<void> {
+        co_await client.connect("headers", "1.0");
+        code = co_await failure_code([&]() -> mcp::Task<void> {
+            json arguments = {{"region", "eu"}};
+            co_await client.call_tool("route", arguments);
+        });
+        client.close();
+    });
+
+    EXPECT_EQ(code, mcp::constants::jsonrpc::g_HEADER_MISMATCH);
+    EXPECT_EQ(raw.rpc_methods(), (std::vector<std::string>{"server/discover", "tools/call"}));
+}
 
 namespace {
 
@@ -979,10 +1049,6 @@ TEST(HttpClientModern, Fallback404Legacy) { expect_legacy_fallback(status_reply(
 
 TEST(HttpClientModern, Fallback405Legacy) { expect_legacy_fallback(status_reply(405)); }
 
-// ---------------------------------------------------------------------------
-// No session in the modern era
-// ---------------------------------------------------------------------------
-
 TEST(HttpClientModern, NoSessionIdSentInModern) {
     asio::io_context io;
     RawServer raw(io, [](const Recorded& request) {
@@ -1061,10 +1127,6 @@ TEST(HttpClientModern, ALegacySseAnswerWithCrlfLinesAndSplitDataIsRead) {
     EXPECT_EQ(tool_names, std::vector<std::string>{"route"});
     EXPECT_EQ(transport->last_event_id(), "2");
 }
-
-// ---------------------------------------------------------------------------
-// Streamed answers
-// ---------------------------------------------------------------------------
 
 TEST(HttpClientModern, StreamedNotificationsArriveBeforeTheResult) {
     asio::io_context io;
@@ -1265,10 +1327,6 @@ TEST(HttpClientModern, CloseEndsTheOpenResponseStream) {
     EXPECT_NE(code, 0);
     EXPECT_EQ(raw.streams_abandoned, 1);
 }
-
-// ---------------------------------------------------------------------------
-// A request whose answer has not started
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -1577,10 +1635,6 @@ TEST(HttpClientModern, ArgumentTooLongForItsHeaderIsRefused) {
     EXPECT_EQ(calls_on_the_wire, 0u);
 }
 
-// ---------------------------------------------------------------------------
-// Against the SDK's own servers
-// ---------------------------------------------------------------------------
-
 namespace {
 
 std::unique_ptr<mcp::Server> make_sdk_server() {
@@ -1741,10 +1795,6 @@ TEST(HttpClientModern, AgainstRunHttpJsonOnly) {
     EXPECT_EQ(outcome.encoded.at("messages").at(0).at("content").at("text"), "ok");
     EXPECT_FALSE(server->is_initialized());
 }
-
-// ---------------------------------------------------------------------------
-// Pinned legacy versions
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -1985,10 +2035,6 @@ TEST(HttpClientPinned, ServerRestrictedPolicyNegotiatesUpAndHeadersFollow) {
             << outcome.requests[index].body;
     }
 }
-
-// ---------------------------------------------------------------------------
-// Errors a legacy client gets with an HTTP error status
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -2249,7 +2295,9 @@ TEST(HttpClientLegacy, NewSessionIsInitializedBeforeTheRequestIsSentAgain) {
     RawServer raw = forgetting_server(io, initializes);
     mcp::ClientOptions options;
     options.protocol = mcp::ClientProtocol::legacy();
-    mcp::Client client(make_transport(io, raw.url()), io.get_executor(), options);
+    auto transport = make_transport(io, raw.url());
+    transport->set_custom_headers({{"X-Api-Key", "key"}});
+    mcp::Client client(transport, io.get_executor(), options);
     run_guarded(io, raw, [&]() -> mcp::Task<void> {
         co_await client.connect("legacy", "1.0");
         co_await client.ping();
@@ -2259,6 +2307,8 @@ TEST(HttpClientLegacy, NewSessionIsInitializedBeforeTheRequestIsSentAgain) {
     EXPECT_EQ(initializes, 2);
     std::vector<std::string> in_new_session;
     for (const auto& request : raw.requests) {
+        // The new session's requests carry the application's headers as the first one's do.
+        EXPECT_EQ(request.header("X-Api-Key"), "key") << request.method << " " << request.body;
         if (request.header("Mcp-Session-Id") == std::optional<std::string>("session-2") &&
             !request.rpc_method().empty()) {
             in_new_session.push_back(request.rpc_method());
@@ -2297,10 +2347,6 @@ TEST(HttpClientLegacy, ForgottenSessionIsNotReplacedWhenTurnedOff) {
     EXPECT_EQ(status, 404u) << other;
     EXPECT_EQ(initializes, 1);
 }
-
-// ---------------------------------------------------------------------------
-// Hostile server
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -2744,6 +2790,120 @@ TEST(HttpClientLegacyStream, StreamWithAnEventIsOpenedAgainNoSoonerThanTheFloor)
         EXPECT_GE(streams.gets[index] - streams.gets[index - 1], std::chrono::milliseconds(100))
             << "between GET " << index << " and the one before";
     }
+}
+
+// The POSTs of initialize and notifications/initialized and the session's GET stream carry the
+// headers set before connecting; the session's DELETE carries the set that replaced them before
+// close().
+TEST(HttpClientCustomHeaders, EachRequestCarriesTheHeadersSetWhenItStarted) {
+    asio::io_context io;
+    RawServer raw(io, [](const Recorded& request) {
+        if (request.method == "GET") {
+            return status_reply(405);
+        }
+        const auto message = request.parsed();
+        if (message.is_object() && message.value("method", "") == "initialize") {
+            auto reply = json_reply(rpc_result(message, legacy_initialize_result()));
+            reply.headers.emplace_back("Mcp-Session-Id", "session-1");
+            return reply;
+        }
+        return status_reply(request.method == "DELETE" ? 200 : 202);
+    });
+    auto transport = make_transport(io, raw.url());
+    transport->set_custom_headers({{"X-Api-Key", "first"}});
+    mcp::ClientOptions options;
+    options.protocol = mcp::ClientProtocol::legacy();
+    mcp::Client client(transport, io.get_executor(), options);
+    const auto received = [&raw](const std::string& method) {
+        return std::ranges::any_of(
+            raw.requests, [&method](const Recorded& request) { return request.method == method; });
+    };
+    const auto get_received = [&received] { return received("GET"); };
+    const auto delete_received = [&received] { return received("DELETE"); };
+    run_guarded(io, raw, [&]() -> mcp::Task<void> {
+        co_await client.connect("headers", "1.0");
+        co_await wait_until(get_received);
+        transport->set_custom_headers({{"X-Trace-Id", "second"}});
+        client.close();
+        co_await wait_until(delete_received);
+    });
+
+    ASSERT_TRUE(delete_received());
+    const std::vector<std::string> sent_first = {"POST initialize", "POST notifications/initialized",
+                                                 "GET "};
+    std::vector<std::string> carried_first;
+    for (const auto& request : raw.requests) {
+        const auto name = request.method + " " + request.rpc_method();
+        if (request.method == "DELETE") {
+            EXPECT_EQ(request.header("X-Trace-Id"), "second");
+            EXPECT_FALSE(request.header("X-Api-Key").has_value());
+            continue;
+        }
+        EXPECT_EQ(request.header("X-Api-Key"), "first") << name;
+        EXPECT_FALSE(request.header("X-Trace-Id").has_value()) << name;
+        carried_first.push_back(name);
+    }
+    EXPECT_EQ(carried_first, sent_first);
+}
+
+TEST(HttpClientCustomHeaders, NamesThatAreNotTokensOrThatTheTransportSetsAreRefused) {
+    asio::io_context io;
+    mcp::HttpClientTransport transport(io.get_executor(), "http://127.0.0.1:9/mcp");
+    for (const std::string name :
+         {"", "X Key", "X-Key:", "X-K\xc3\xa9y", "host", "Content-length", "expect", "Accept-Encoding",
+          "MCP-SESSION-ID", "last-event-id", "mcp-param-Region"}) {
+        std::map<std::string, std::string> headers = {{name, "value"}};
+        EXPECT_THROW(transport.set_custom_headers(std::move(headers)), std::invalid_argument) << name;
+    }
+    EXPECT_NO_THROW(transport.set_custom_headers({{"X-Key", "value"}, {"Mcp-Paramount", "value"}}));
+}
+
+TEST(HttpClientCustomHeaders, ValuesWithControlCharactersAreRefused) {
+    asio::io_context io;
+    mcp::HttpClientTransport transport(io.get_executor(), "http://127.0.0.1:9/mcp");
+    for (const std::string value : {std::string("a\r\nX-Other: b"), std::string("a\nb"),
+                                    std::string("a\0b", 3), std::string("a\x7f")}) {
+        std::map<std::string, std::string> headers = {{"X-Key", value}};
+        EXPECT_THROW(transport.set_custom_headers(std::move(headers)), std::invalid_argument);
+    }
+    EXPECT_NO_THROW(transport.set_custom_headers({{"X-Key", "tab\tspace caf\xc3\xa9"}}));
+}
+
+// Boost.Beast cannot put a longer name or value on a request.
+TEST(HttpClientCustomHeaders, NamesAndValuesLongerThan65533BytesAreRefused) {
+    asio::io_context io;
+    mcp::HttpClientTransport transport(io.get_executor(), "http://127.0.0.1:9/mcp");
+    constexpr std::size_t limit = 65533;
+    EXPECT_THROW(transport.set_custom_headers({{std::string(limit + 1, 'x'), "value"}}),
+                 std::invalid_argument);
+    EXPECT_THROW(transport.set_custom_headers({{"X-Key", std::string(limit + 1, 'v')}}),
+                 std::invalid_argument);
+    EXPECT_NO_THROW(transport.set_custom_headers({{std::string(limit, 'x'), std::string(limit, 'v')}}));
+}
+
+TEST(HttpClientCustomHeaders, NamesThatDifferOnlyInCaseAreRefused) {
+    asio::io_context io;
+    mcp::HttpClientTransport transport(io.get_executor(), "http://127.0.0.1:9/mcp");
+    EXPECT_THROW(transport.set_custom_headers({{"X-Key", "a"}, {"Y-Key", "b"}, {"x-key", "c"}}),
+                 std::invalid_argument);
+}
+
+// A refused call changes nothing: after each refusal the other call is accepted again.
+TEST(HttpClientCustomHeaders, AuthorizationComesFromTheHeadersOrTheBearerProviderNotBoth) {
+    asio::io_context io;
+    mcp::HttpClientTransport transport(io.get_executor(), "http://127.0.0.1:9/mcp");
+    const std::map<std::string, std::string> basic = {{"authorization", "Basic dXNlcjpwYXNz"}};
+    const auto provider = [] { return std::string("token"); };
+
+    transport.set_custom_headers(basic);
+    EXPECT_THROW(transport.set_bearer_token_provider(provider), std::invalid_argument);
+    EXPECT_NO_THROW(transport.set_bearer_token_provider({}));
+    EXPECT_NO_THROW(transport.set_custom_headers(basic));
+
+    transport.set_custom_headers({});
+    transport.set_bearer_token_provider(provider);
+    EXPECT_THROW(transport.set_custom_headers(basic), std::invalid_argument);
+    EXPECT_NO_THROW(transport.set_bearer_token_provider(provider));
 }
 
 }  // namespace transport_http_client_modern_test

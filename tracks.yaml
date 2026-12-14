@@ -27,7 +27,7 @@ tracks:
     ros_distro: jazzy
     vcs_type: git
     vcs_uri: https://github.com/yurirocha15/mcp-cpp-sdk.git
-    version: 0.4.0
+    version: 0.5.0
   lyrical:
     actions: *id001
     devel_branch: main
@@ -41,7 +41,7 @@ tracks:
     ros_distro: lyrical
     vcs_type: git
     vcs_uri: https://github.com/yurirocha15/mcp-cpp-sdk.git
-    version: 0.4.0
+    version: 0.5.0
   rolling:
     actions: *id001
     devel_branch: main
@@ -55,4 +55,4 @@ tracks:
     ros_distro: rolling
     vcs_type: git
     vcs_uri: https://github.com/yurirocha15/mcp-cpp-sdk.git
-    version: 0.4.0
+    version: 0.5.0

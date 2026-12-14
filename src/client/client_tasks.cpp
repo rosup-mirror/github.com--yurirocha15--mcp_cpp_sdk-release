@@ -7,7 +7,7 @@ namespace mcp {
 
 Task<nlohmann::json> Client::Impl::task_request(std::shared_ptr<Impl> state, std::string_view method,
                                                 nlohmann::json params, RequestOptions request_options) {
-    co_return co_await request(state, method, params, request_options, true);
+    co_return co_await request(state, method, std::move(params), request_options, true);
 }
 
 Task<DetailedTask> Client::Impl::task_state(std::shared_ptr<Impl> state, nlohmann::json params,
@@ -59,7 +59,8 @@ Task<nlohmann::json> Client::Impl::wait_for_task(std::shared_ptr<Impl> state, nl
             }
             if (!fresh->empty()) {
                 std::shared_ptr<const nlohmann::json> questions = std::move(fresh);
-                auto responses = co_await answer_input_requests(state, std::move(questions), limit);
+                auto responses = co_await answer_input_requests(state, std::move(questions), limit,
+                                                                request_options.input_answerer);
                 nlohmann::json update = {
                     {"taskId", params.at("taskId")},
                     {"inputResponses", std::move(responses)},
@@ -92,7 +93,7 @@ Task<CallToolResult> Client::Impl::call_tool_following(std::shared_ptr<Impl> sta
     }
     const auto route = route_progress(state, params, request_options);
     nlohmann::json reply =
-        co_await request(state, methods::g_TOOLS_CALL, params, request_options, true);
+        co_await request(state, methods::g_TOOLS_CALL, std::move(params), request_options, true);
     if (is_task_result(reply)) {
         nlohmann::json task_params = {{"taskId", nlohmann::json()}};
         try {
@@ -101,7 +102,7 @@ Task<CallToolResult> Client::Impl::call_tool_following(std::shared_ptr<Impl> sta
             throw McpError(mcp::constants::jsonrpc::g_INVALID_REQUEST,
                            "Invalid task: " + detail::sanitize_for_diagnostics(error.what()));
         }
-        // Nobody else holds this task, so a call that gives up on it asks the server to stop it.
+        // No other caller holds this task, so a call that gives up on it asks the server to stop it.
         std::exception_ptr gave_up;
         nlohmann::json finished;
         try {
@@ -138,7 +139,7 @@ Task<std::variant<CallToolResult, TaskHandle>> Client::Impl::start_tool(
     }
     const auto route = route_progress(state, params, request_options);
     nlohmann::json reply =
-        co_await request(state, methods::g_TOOLS_CALL, params, request_options, true);
+        co_await request(state, methods::g_TOOLS_CALL, std::move(params), request_options, true);
     if (is_task_result(reply)) {
         try {
             co_return std::variant<CallToolResult, TaskHandle>(

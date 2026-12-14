@@ -12,6 +12,32 @@
 
 namespace mcp::detail::constants {
 
+/// Deprecation notices (DeprecationReporter).
+namespace deprecation {
+
+/// Set to a non-empty value, it stops the notices that have no handler from going to standard error.
+inline constexpr std::string_view g_SILENCE_ENV = "MCP_SILENCE_DEPRECATION_NOTICES";
+/// The earliest removal of the features protocol revision 2026-07-28 deprecates.
+inline constexpr std::string_view g_REVISION_ON_OR_AFTER_2027_07_28 =
+    "first revision released on or after 2027-07-28";
+
+}  // namespace deprecation
+
+/// URL-mode elicitations and their completion notifications.
+namespace elicitation {
+
+/// Most URL-mode elicitations the sessions of one server keep a record of, to route their
+/// completion notifications.
+inline constexpr std::size_t g_MAX_RECORDS = 4096;
+/// Most of those records one session keeps; its oldest goes first.
+inline constexpr std::size_t g_MAX_RECORDS_PER_SESSION = 256;
+/// How long a record lasts: an out-of-band flow, such as a sign-in, can take hours.
+inline constexpr std::chrono::hours g_RECORD_TTL{24};
+/// Most URL-mode elicitation ids a client remembers, to tell the completions it expects.
+inline constexpr std::size_t g_MAX_CLIENT_IDS = 1024;
+
+}  // namespace elicitation
+
 /// Alphabets and bit arithmetic for hexadecimal, base64, base64url and percent encoding.
 namespace encoding {
 
@@ -254,14 +280,25 @@ inline constexpr int g_TIMEOUT_SECONDS = 30;
 /// The default of HttpClientTransport::set_response_timeout().
 inline constexpr std::chrono::milliseconds g_DEFAULT_RESPONSE_TIMEOUT = std::chrono::minutes(10);
 
-/// The buffer a response body is read into, a part at a time.
+/// How much of a response one read takes: the room made in the read buffer first, without which
+/// Beast reads 512 bytes at a time, and the size of the parts a body is copied out in.
 inline constexpr std::size_t g_READ_CHUNK_BYTES = 8192;
 
 /// First status code of an error response (400 Bad Request).
 inline constexpr int g_STATUS_BAD_REQUEST = 400;
 
-/// The most a single response body or SSE line may hold before the exchange is abandoned.
-inline constexpr std::size_t g_MAX_MODERN_MESSAGE_BYTES = std::size_t{16} * 1024 * 1024;
+/// 404 Not Found.
+inline constexpr unsigned int g_STATUS_NOT_FOUND = 404;
+
+/// 410 Gone.
+inline constexpr unsigned int g_STATUS_GONE = 410;
+
+/// The default for the most one response body, SSE line or SSE event may hold before the exchange
+/// is abandoned.
+inline constexpr std::size_t g_DEFAULT_MAX_MESSAGE_BYTES = std::size_t{16} * 1024 * 1024;
+
+/// What an SSE data line carries besides its data: the field name and one space ("data: ").
+inline constexpr std::size_t g_SSE_FIELD_NAME_SLACK_BYTES = 6;
 
 /// How many times one request's event stream is resumed after it ends without the response.
 inline constexpr int g_MAX_STREAM_RESUMES = 3;
@@ -281,13 +318,67 @@ inline constexpr std::size_t g_MAX_PARAM_HEADER_BYTES = 4096;
 /// The most pages of tools/list one schema refresh follows.
 inline constexpr int g_MAX_REFRESH_PAGES = 64;
 
-/// The most connections a transport keeps open between requests for the next ones.
-inline constexpr std::size_t g_MAX_IDLE_CONNECTIONS = 4;
+/// How many connections a transport keeps open between requests for the next ones, unless
+/// HttpClientTransport::set_max_idle_connections() says otherwise.
+inline constexpr std::size_t g_DEFAULT_MAX_IDLE_CONNECTIONS = 4;
 
 /// How long a kept connection waits for its next request before it is closed.
 inline constexpr std::chrono::seconds g_IDLE_CONNECTION_TIMEOUT{90};
 
+/// Header fields that the client transports set themselves, that frame a message, or that ask
+/// for what the transports do not do (an interim 100 response, a compressed body), so
+/// set_custom_headers() refuses them, compared without regard to case.
+inline constexpr std::array<std::string_view, 15> g_RESERVED_HEADERS = {
+    "Host",
+    "Content-Length",
+    "Content-Type",
+    "Transfer-Encoding",
+    "Connection",
+    "Expect",
+    "Accept",
+    "Accept-Encoding",
+    "Cache-Control",
+    "Proxy-Authorization",
+    "MCP-Protocol-Version",
+    "Mcp-Session-Id",
+    "Last-Event-ID",
+    "Mcp-Method",
+    "Mcp-Name",
+};
+
+/// The longest header name or value set_custom_headers() takes: Boost.Beast keeps the size of
+/// each, plus two, in 16 bits.
+inline constexpr std::size_t g_MAX_CUSTOM_HEADER_BYTES = 65533;
+
+/// The prefix of the headers that mirror a tool's arguments, which set_custom_headers() refuses
+/// too.
+inline constexpr std::string_view g_RESERVED_HEADER_PREFIX = "Mcp-Param-";
+
 }  // namespace http_client
+
+/// The HTTP+SSE transport of protocol revision 2024-11-05.
+namespace sse_legacy {
+
+/// The name the client transport's errors give.
+inline constexpr std::string_view g_TRANSPORT_NAME = "LegacySseClientTransport";
+
+/// The event that names the URL messages are POSTed to.
+inline constexpr std::string_view g_EVENT_ENDPOINT = "endpoint";
+
+inline constexpr std::string_view g_EVENT_MESSAGE = "message";
+
+inline constexpr std::string_view g_CONTENT_TYPE_EVENT_STREAM = "text/event-stream";
+
+/// The query parameter of the message URL that names the session.
+inline constexpr std::string_view g_SESSION_ID_PARAMETER = "sessionId";
+
+/// The last space or control character code, none of which an endpoint may hold.
+inline constexpr unsigned char g_LAST_SPACE_OR_CONTROL = 0x20;
+
+/// DEL, which an endpoint may not hold either.
+inline constexpr unsigned char g_DELETE_CHARACTER = 0x7f;
+
+}  // namespace sse_legacy
 
 /// URL prefixes the transports and the OAuth client compare against.
 namespace url {
@@ -318,6 +409,18 @@ inline constexpr std::size_t g_WATCH_READ_SIZE = 4096;
 inline constexpr std::size_t g_MAX_READ_AHEAD = std::size_t{64} * 1024;
 
 }  // namespace modern_exchange
+
+/// Waiting for requests to finish when an HTTP endpoint drains.
+namespace drain {
+
+/// How often the wait looks again at the requests still being served.
+inline constexpr std::chrono::milliseconds g_POLL_INTERVAL = std::chrono::milliseconds(10);
+
+/// The longest timeout a drain or shutdown deadline measures; a longer one is cut to it, which
+/// keeps `now + timeout` within the clock's range.
+inline constexpr std::chrono::milliseconds g_MAX_TIMEOUT = std::chrono::hours(24) * 365 * 10;
+
+}  // namespace drain
 
 /// Memory for the requests an HTTP server reads.
 namespace http_request {
@@ -405,6 +508,12 @@ namespace mrtr {
 /// How often a retry waiting for its parked handler looks for its own cancellation, which it
 /// passes on to the handler.
 inline constexpr std::chrono::milliseconds g_CANCEL_POLL_INTERVAL{50};
+
+/// While the handler of a request still runs or has a question on its way, the request looks
+/// again after this long whether every question of the round is asked; each look that finds the
+/// handler busy doubles the wait, up to g_SETTLE_POLL_MAX.
+inline constexpr std::chrono::milliseconds g_SETTLE_POLL_FIRST{1};
+inline constexpr std::chrono::milliseconds g_SETTLE_POLL_MAX{16};
 
 /// The shortest `requestState` limit (MrtrOptions::max_state_bytes) that set_mrtr_options() accepts.
 /// A state that carries one question, a principal digest and a parameters digest seals to fewer

@@ -10,14 +10,18 @@
 #include <mcp/protocol/protocol.hpp>
 #include <mcp/server/cache_hint.hpp>
 #include <mcp/server/handler.hpp>
+#include <mcp/server/http_run_options.hpp>
+#include <mcp/server/listen_event.hpp>
 #include <mcp/server/middleware.hpp>
 #include <mcp/server/mrtr_options.hpp>
 #include <mcp/server/protocol_policy.hpp>
+#include <mcp/server/request_error.hpp>
 #include <mcp/server/sync_server.hpp>
 #include <mcp/server/task_options.hpp>
 #include <mcp/server/task_store.hpp>
 #include <mcp/server/tool_params.hpp>
 #include <mcp/server/tool_validation.hpp>
+#include <mcp/server/url_elicitation.hpp>
 #include <mcp/transport/request_context.hpp>
 #include <mcp/transport/transport.hpp>
 
@@ -44,6 +48,8 @@ namespace mcp {
 class StreamableHttpSessionManager;
 
 namespace detail {
+class DeprecationReporter;
+class PushedSession;
 class RunControl;
 }  // namespace detail
 
@@ -212,7 +218,7 @@ class MCP_API Server {
     /**
      * @brief Register a low-level tool whose handler returns a complete CallToolResult JSON object.
      *
-     * Unlike add_tool(), this escape hatch never normalizes arbitrary output.
+     * Unlike add_tool(), the handler's output is never normalized.
      * Every returned value is validated as a complete CallToolResult before it
      * is sent to the client.
      *
@@ -417,11 +423,11 @@ class MCP_API Server {
     void use(Middleware mw);
 
     /**
-     * @brief Register a completion handler for completion/complete requests.
+     * @brief Register the provider that answers completion/complete requests.
      *
-     * @param handler The handler that provides completion results.
+     * @param provider Returns the completions for each request.
      */
-    void set_completion_provider(CompletionHandler handler);
+    void set_completion_provider(CompletionProvider provider);
 
     /**
      * @brief Set which checks apply to tool calls.
@@ -444,6 +450,17 @@ class MCP_API Server {
     /// Progress and log notifications dropped by set_notification_rate_limit() since this server
     /// was created.
     [[nodiscard]] std::uint64_t dropped_notifications() const;
+
+    /**
+     * @brief Receive the notice of each deprecated feature this server's handlers use.
+     *
+     * @details The first call to Context::log(), Context::log_info(), Context::sample_llm(),
+     * Context::request_roots() or get_log_level() reports its feature once, for this server and
+     * the servers built for its other sessions. Must be called before run().
+     *
+     * @param handler Receives each notice; an empty handler restores standard error.
+     */
+    void on_deprecation(DeprecationHandler handler);
 
     /**
      * @brief Run tool, resource, prompt and extension method handlers on @p executor instead of
@@ -849,7 +866,10 @@ class MCP_API Server {
      * @p configure the endpoint keeps its default settings, so a request carrying an Origin
      * header is answered with 403.
      *
-     * stop() ends the call as SIGINT does, and bound_port() gives the port it listens on.
+     * stop() ends the call as SIGINT does, and bound_port() gives the port it listens on. The
+     * requests being served when a shutdown begins are answered, within
+     * mcp::constants::shutdown::g_TIMEOUT_MS, before the connections close. HttpRunOptions
+     * describes the steps.
      *
      * @param host  Local address to bind (e.g. "0.0.0.0" or "127.0.0.1").
      * @param port  TCP port to listen on, or 0 for one the system chooses.
@@ -860,15 +880,34 @@ class MCP_API Server {
                   const std::function<void(StreamableHttpSessionManager&)>& configure = {});
 
     /**
+     * @brief Run the server over HTTP as run_http() above does, with @p options, blocking until
+     *        shutdown.
+     *
+     * @details See HttpRunOptions for the shutdown steps. Exceptions from listening and from
+     * HttpRunOptions::on_start, on_drain_start and on_shutdown reach the caller once the shutdown
+     * has run.
+     *
+     * @param host  Local address to bind (e.g. "0.0.0.0" or "127.0.0.1").
+     * @param port  TCP port to listen on, or 0 for one the system chooses.
+     * @param options How to run and shut down.
+     * @throws std::invalid_argument When `options.io_threads` is zero, a timeout is negative,
+     *         `options.drain_timeout` is longer than `options.shutdown_timeout`, or the two are
+     *         equal while `options.on_shutdown` is set; nothing runs.
+     */
+    void run_http(const std::string& host, uint16_t port, const HttpRunOptions& options);
+
+    /**
      * @brief Ends the runs of this server in progress: run_stdio() and run_http() return as they
      *        do on SIGINT, run() closes its transport and completes as it does when the transport
      *        closes, and a StreamableHttpSessionManager constructed with this server closes.
      *
-     * @details May be called from any thread, including from a handler. As on SIGINT, the transport
-     * closes at once, so a request still being served is not answered, and run_stdio() and
-     * run_http() return once the handlers still running have finished, or after
-     * mcp::constants::shutdown::g_TIMEOUT_MS. A synchronous handler that runs on the server's own
-     * loop holds that loop, and with it the deadline, until it returns; one on the
+     * @details May be called from any thread, including from a handler. As on SIGINT, run_stdio()
+     * closes its transport at once, so a request still being served is not answered, and run_stdio()
+     * returns once the handlers still running have finished, or after
+     * mcp::constants::shutdown::g_TIMEOUT_MS. run_http() drains first (see HttpRunOptions): the
+     * requests being served are answered, and it returns once the handlers still running have
+     * finished, or at HttpRunOptions::shutdown_timeout. A synchronous handler that runs on the server's
+     * own loop holds that loop, and with it the deadline, until it returns; one on the
      * set_handler_executor() executor is left running. The handler of a tool call made as a task
      * is not waited for either: it goes on, and a question it asks the client afterwards is never
      * answered. Does nothing when the server is not running: a run that starts after the call is
@@ -989,6 +1028,51 @@ class MCP_API Server {
     Task<void> notify_resource_updated(const std::string& uri);
 
     /**
+     * @brief Send the notification @p method to every session of protocol revision 2025-11-25 or
+     *        earlier.
+     *
+     * @details Reaches the sessions that began with initialize: the session of run() or run_stdio(),
+     * or each session of run_http(). A 2026-07-28 client receives only the notification types its
+     * subscriptions/listen stream asked for, so it gets none of these. Those types go through
+     * notify_tools_list_changed(), notify_prompts_list_changed(), notify_resources_list_changed()
+     * and notify_resource_updated(), which reach both kinds of client, and so do the other
+     * notifications this server addresses itself; notify() refuses them all. A session whose
+     * transport cannot take the message ends through that transport.
+     *
+     * @param method The method, such as one that an extension defines.
+     * @param params The params, an object; none when absent.
+     * @throws std::invalid_argument If @p params is not an object, or @p method is
+     *         notifications/tools/list_changed, notifications/prompts/list_changed,
+     *         notifications/resources/list_changed, notifications/resources/updated,
+     *         notifications/tasks, notifications/elicitation/complete, notifications/progress,
+     *         notifications/message, notifications/cancelled, notifications/initialized or
+     *         notifications/subscriptions/acknowledged.
+     */
+    Task<void> notify(std::string method, std::optional<nlohmann::json> params = std::nullopt);
+
+    /**
+     * @brief Tell a client that a URL-mode elicitation has completed, after the handler that
+     *        sent it has returned.
+     *
+     * @details Sends `notifications/elicitation/complete` naming @p elicitation_id to the session
+     * that sent the elicitation through Context::elicit() or UrlElicitationRequired, and to no
+     * other session of this server or of run_http(). It is sent when that session still runs,
+     * negotiated 2025-11-25 and its client declared URL-mode elicitation. The notification goes
+     * once: the record of the id ends whether or not it is sent. Over HTTP, a client with no GET
+     * stream open gets it on its first one, and a client that had one reads it from the event store
+     * with a GET that names `Last-Event-ID`. A record also ends when its session ends, after 24 hours,
+     * and when the sessions hold too many: 256 for one session, whose oldest goes first, and 4096 for
+     * the server. An id no record holds, as for a session of an earlier revision or a 2026-07-28
+     * request, sends nothing.
+     *
+     * The Server object must outlive the returned task.
+     *
+     * @param elicitation_id The `elicitationId` of the elicitation.
+     * @return A task that resolves to whether the notification was sent.
+     */
+    Task<bool> notify_elicitation_complete(const std::string& elicitation_id);
+
+    /**
      * @brief Ends every open subscriptions/listen stream gracefully.
      *
      * Each stream's request is answered with its empty `resultType: "complete"` result carrying
@@ -1002,29 +1086,110 @@ class MCP_API Server {
     /// @brief The number of subscriptions/listen streams currently open on this server.
     [[nodiscard]] std::size_t subscription_count() const;
 
-    /// @brief Callback invoked when a client subscribes to or unsubscribes from a resource URI.
-    using SubscriptionHandler = std::function<void(const std::string& uri)>;
+    /// @brief Handles a client's subscribe to or unsubscribe from a resource URI.
+    /// @details @p ctx is the request's; Context::session_key() names the session that sent it.
+    using SubscriptionHandler = std::function<void(const Context& ctx, std::string_view uri)>;
 
     /**
-     * @brief Register a callback invoked after a successful resource subscription.
+     * @brief Register a handler for each resources/subscribe, before the subscription is
+     *        recorded.
      *
-     * @param handler Callback receiving the subscribed resource URI.
+     * @details An exception it throws refuses the subscription: nothing is recorded, and the
+     * request is answered as a handler's exception is, a RequestError with its own code and data.
+     * It runs on the thread that serves the request.
+     *
+     * @param handler Receives the request's Context and the resource URI.
      */
-    void on_subscribe(const SubscriptionHandler& handler);
+    void on_subscribe(SubscriptionHandler handler);
 
     /**
-     * @brief Register a callback invoked after a successful resource unsubscription.
+     * @brief Register a handler for each resources/unsubscribe, before the subscription is
+     *        removed.
      *
-     * @param handler Callback receiving the unsubscribed resource URI.
+     * @details It runs whether or not the session held a subscription to the URI. An exception it
+     * throws answers the request as a handler's exception does and leaves the subscription. It runs
+     * on the thread that serves the request.
+     *
+     * @param handler Receives the request's Context and the resource URI.
      */
-    void on_unsubscribe(const SubscriptionHandler& handler);
+    void on_unsubscribe(SubscriptionHandler handler);
+
+    /// @brief Handles the end of a session, with the Context::session_key() of its requests.
+    using SessionEndHandler = std::function<void(std::uint64_t session_key)>;
+
+    /**
+     * @brief Register a callback for the end of each session that began with an initialize request.
+     *
+     * @details It runs once for each such session, however the session ends: its transport closes,
+     * its HTTP session is deleted or expires, the server stops, or the Server is destroyed. It runs
+     * on the thread that ends the session, once the requests the session was serving have ended,
+     * except in these cases. It runs at once when the session's teardown fails or the Server is
+     * destroyed. A server run on one HttpServerTransport reports a deleted session when the next
+     * one begins, or when it stops, while a request of that session may still run. When the
+     * session's event loop is destroyed first, it runs on the thread that destroys the loop: past
+     * the shutdown deadline, run_stdio() and run_http() destroy theirs on a thread of their own
+     * once the handlers on the set_handler_executor() executor have returned, after they returned
+     * themselves. 2026-07-28 requests belong to no session. An exception it throws is ignored.
+     *
+     * @param handler The callback; an empty one removes it.
+     */
+    void on_session_end(SessionEndHandler handler);
+
+    /// @brief Callback invoked when a subscriptions/listen stream opens or closes.
+    using ListenHandler = std::function<void(const ListenEvent&)>;
+
+    /**
+     * @brief Register a callback for the 2026-07-28 subscriptions/listen streams of this server.
+     *
+     * @details The callback receives a ListenEvent of kind ListenEventKind::eOpened once the server
+     * has decided what a stream receives, before it sends the acknowledgment, and one of kind
+     * ListenEventKind::eClosed when that stream ends. It runs on the thread that serves the request.
+     * An exception it throws when a stream opens answers the request as a handler's exception does,
+     * and no stream opens; one it throws when a stream closes is ignored. on_subscribe() and
+     * on_unsubscribe() concern the resources/subscribe requests of earlier revisions only.
+     *
+     * @param handler The callback; an empty one removes it.
+     */
+    void on_listen(ListenHandler handler);
+
+    /// @brief Handles a client's notifications/roots/list_changed, with the Context::principal() of
+    /// the session that sent it.
+    using RootsListChangedHandler = std::function<void(std::string_view principal)>;
+
+    /**
+     * @brief Register a handler for the notifications/roots/list_changed that clients send.
+     *
+     * @deprecated Protocol revision 2026-07-28 deprecates roots (SEP-2577); the specification may
+     * remove it in the first revision released on or after 2027-07-28. See the Deprecations guide.
+     *
+     * @details A client that declared `roots.listChanged` sends the notification when its roots
+     * change, in a session of 2025-11-25 or earlier; revision 2026-07-28 has no such notification.
+     * The handler receives the principal of the session that sent it, as Context::principal()
+     * gives it, once for each notification after the session is initialized. An exception it
+     * throws is ignored. A handler that needs the new roots asks for them with
+     * Context::request_roots().
+     *
+     * @param handler The handler; an empty one removes it.
+     */
+    MCP_DEPRECATED(
+        "SEP-2577: Roots is deprecated since protocol revision 2026-07-28; earliest "
+        "removal: first revision released on or after 2027-07-28; pass directories or files "
+        "through tool parameters, resource URIs or server configuration")
+    void on_roots_list_changed(RootsListChangedHandler handler);
 
     /**
      * @brief Get the currently active server log level.
      *
+     * @deprecated Protocol revision 2026-07-28 deprecates logging (SEP-2577). See the Deprecations
+     * guide.
+     *
      * @return The log level used when filtering context log messages of requests of 2025-11-25
      * and earlier. A 2026-07-28 request is filtered by its own io.modelcontextprotocol/logLevel.
      */
+    MCP_DEPRECATED(
+        "SEP-2577: Logging is deprecated since protocol revision 2026-07-28; earliest "
+        "removal: first revision released on or after 2027-07-28; log to stderr on stdio "
+        "and use OpenTelemetry for observability")
     [[nodiscard]] LoggingLevel get_log_level() const;
 
    private:
@@ -1105,6 +1270,11 @@ class MCP_API Server {
 
     friend class SyncServer;
     friend class StreamableHttpSessionManager;
+    friend class detail::PushedSession;
+
+    /// Reports each deprecated feature to this server's deprecation handler, once for the servers
+    /// sharing its registry.
+    [[nodiscard]] std::shared_ptr<detail::DeprecationReporter> deprecation_reporter() const;
 
     /// The runs of this server in progress, which the run forms register with.
     [[nodiscard]] std::shared_ptr<detail::RunControl> run_control() const;

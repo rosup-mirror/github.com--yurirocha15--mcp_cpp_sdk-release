@@ -76,7 +76,7 @@ namespace {
 /// Loopback HTTP server that answers a scripted handler and records everything it received.
 ///
 /// `accepts()` is the socket ledger the security tests assert on: a control that refuses a target
-/// must leave it at zero even though this server is listening and would happily accept.
+/// must leave it at zero while this server is listening.
 class LoopbackServer final {
    public:
     using Handler =
@@ -94,6 +94,9 @@ class LoopbackServer final {
     [[nodiscard]] const std::vector<std::string>& targets() const { return targets_; }
     [[nodiscard]] const std::vector<std::string>& bodies() const { return bodies_; }
     [[nodiscard]] const std::vector<std::string>& authorizations() const { return authorizations_; }
+    [[nodiscard]] const std::vector<std::string>& protocol_versions() const {
+        return protocol_versions_;
+    }
     [[nodiscard]] int accepts() const { return accepts_; }
 
     /// Serve at most `request_budget` requests, then stop. close() aborts a pending accept so the
@@ -121,6 +124,7 @@ class LoopbackServer final {
             targets_.emplace_back(request.target());
             bodies_.push_back(request.body());
             authorizations_.emplace_back(request[http::field::authorization]);
+            protocol_versions_.emplace_back(request["MCP-Protocol-Version"]);
 
             auto response = handler_(request);
             response.version(request.version());
@@ -145,6 +149,7 @@ class LoopbackServer final {
     std::vector<std::string> targets_;
     std::vector<std::string> bodies_;
     std::vector<std::string> authorizations_;
+    std::vector<std::string> protocol_versions_;
     int accepts_{0};
 };
 
@@ -208,7 +213,7 @@ mcp::auth::MetadataFetchPolicy loopback_policy(const std::string& origin) {
 }
 
 /// Consent callback that echoes the recorded state and issuer, as a compliant server would.
-mcp::auth::AuthorizationCallback echoing_callback(std::string* captured_url) {
+mcp::auth::AuthorizationHandler echoing_callback(std::string* captured_url) {
     return [captured_url](const mcp::auth::AuthorizationRequest& request)
                -> mcp::Task<mcp::auth::AuthorizationResponse> {
         if (captured_url != nullptr) {
@@ -483,6 +488,604 @@ TEST(AuthAuthorizationManagerTest, RefusesAnAuthorizationServerThatDoesNotListS2
     }
 }
 
+namespace {
+
+struct ChallengeOutcome {
+    bool authorized{false};
+    std::string error;
+    std::optional<mcp::auth::AuthorizationRequest> record;
+};
+
+mcp::Task<ChallengeOutcome> handle(mcp::auth::OAuthAuthorizationManager& manager,
+                                   std::string challenge) {
+    ChallengeOutcome outcome;
+    try {
+        outcome.authorized = co_await manager.try_handle_challenge(challenge);
+        outcome.record = manager.last_authorization_request();
+    } catch (const std::exception& error) {
+        outcome.error = error.what();
+    }
+    co_return outcome;
+}
+
+mcp::auth::OAuthAuthorizationConfig legacy_config(const std::string& base) {
+    mcp::auth::OAuthAuthorizationConfig config;
+    config.server_url = base + "/mcp";
+    config.client_id = "test-client";
+    config.redirect_uri = "http://127.0.0.1:9999/callback";
+    config.policy = loopback_policy(base);
+    return config;
+}
+
+bool is_protected_resource_target(const std::string& target) {
+    return target.rfind("/.well-known/oauth-protected-resource", 0) == 0;
+}
+
+}  // namespace
+
+// A 2025-03-26 server publishes no protected resource metadata; its authorization server is its
+// origin, whose metadata may name an issuer under a path of that origin.
+TEST(AuthAuthorizationManagerTest, TakesTheOriginForTheAuthorizationServerOfAServerWithoutMetadata) {
+    for (const std::string prefix : {"", "/oauth"}) {
+        SCOPED_TRACE(prefix);
+        asio::io_context io_ctx;
+        LoopbackServer server(io_ctx);
+        const auto base = server.base_url();
+        server.set_handler([&base, &prefix](const http::request<http::string_body>& request) {
+            const std::string target(request.target());
+            if (target == "/.well-known/oauth-authorization-server") {
+                json metadata = auth_server_metadata(base + prefix, false);
+                return json_response(metadata);
+            }
+            if (target == prefix + "/token") {
+                return json_response(token_document());
+            }
+            return status_response(http::status::not_found);
+        });
+        mcp_test::spawn_detached(io_ctx, server.serve(4));
+
+        bool consent_saw_fallback = false;
+        auto callback = [&consent_saw_fallback](const mcp::auth::AuthorizationRequest& request)
+            -> mcp::Task<mcp::auth::AuthorizationResponse> {
+            consent_saw_fallback = request.legacy_discovery;
+            mcp::auth::AuthorizationResponse response;
+            response.code = "test-authorization-code";
+            response.state = request.state;
+            co_return response;
+        };
+        ChallengeOutcome outcome;
+        auto store = std::make_shared<mcp::auth::InMemoryTokenStore>();
+        mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+            mcp::auth::OAuthAuthorizationManager manager(io_ctx.get_executor(), store,
+                                                         legacy_config(base), callback);
+            outcome = co_await handle(manager, R"(Bearer realm="mcp")");
+            server.close();
+        });
+        io_ctx.run();
+
+        ASSERT_EQ(outcome.error, "");
+        EXPECT_TRUE(outcome.authorized);
+        EXPECT_TRUE(consent_saw_fallback);
+        ASSERT_TRUE(outcome.record.has_value());
+        EXPECT_TRUE(outcome.record->legacy_discovery);
+        EXPECT_EQ(outcome.record->issuer, base + prefix);
+        EXPECT_EQ(outcome.record->resource, base + "/mcp");
+        EXPECT_EQ(outcome.record->authorization_url.rfind(base + prefix + "/authorize?", 0), 0U);
+        const std::vector<std::string> expected{
+            "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-authorization-server", prefix + "/token"};
+        EXPECT_EQ(server.targets(), expected);
+        ASSERT_TRUE(store->load(base + "/mcp").has_value());
+        EXPECT_EQ(store->load(base + "/mcp")->access_token, "granted-access-token");
+    }
+}
+
+TEST(AuthAuthorizationManagerTest, UsesTheDefaultEndpointsWhenTheOriginPublishesNoMetadataEither) {
+    asio::io_context io_ctx;
+    LoopbackServer server(io_ctx);
+    const auto base = server.base_url();
+    server.set_handler([](const http::request<http::string_body>& request) {
+        const std::string target(request.target());
+        if (target == "/register") {
+            auto response = json_response({{"client_id", "registered-client"}});
+            response.result(http::status::created);
+            return response;
+        }
+        if (target == "/token") {
+            return json_response(token_document());
+        }
+        return status_response(http::status::not_found);
+    });
+    mcp_test::spawn_detached(io_ctx, server.serve(6));
+
+    auto config = legacy_config(base);
+    // No client_id, so the client registers at the default registration endpoint.
+    config.client_id.clear();
+    config.on_deprecation = [](const mcp::DeprecationNotice&) {};
+    ChallengeOutcome outcome;
+    mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+        mcp::auth::OAuthAuthorizationManager manager(io_ctx.get_executor(),
+                                                     std::make_shared<mcp::auth::InMemoryTokenStore>(),
+                                                     config, echoing_callback(nullptr));
+        outcome = co_await handle(manager, R"(Bearer realm="mcp")");
+        server.close();
+    });
+    io_ctx.run();
+
+    ASSERT_EQ(outcome.error, "");
+    EXPECT_TRUE(outcome.authorized);
+    ASSERT_TRUE(outcome.record.has_value());
+    EXPECT_TRUE(outcome.record->legacy_discovery);
+    EXPECT_EQ(outcome.record->issuer, base);
+    EXPECT_EQ(outcome.record->client_id, "registered-client");
+    const auto& url = outcome.record->authorization_url;
+    EXPECT_EQ(url.rfind(base + "/authorize?", 0), 0U) << url;
+    EXPECT_NE(url.find("code_challenge_method=S256"), std::string::npos) << url;
+    EXPECT_NE(url.find("code_challenge="), std::string::npos) << url;
+    const std::vector<std::string> expected{"/.well-known/oauth-protected-resource/mcp",
+                                            "/.well-known/oauth-protected-resource",
+                                            "/.well-known/oauth-authorization-server",
+                                            "/.well-known/openid-configuration",
+                                            "/register",
+                                            "/token"};
+    EXPECT_EQ(server.targets(), expected);
+}
+
+// Revision 2025-03-26 names only the RFC 8414 location, so what the OpenID Connect location answers
+// does not decide whether the origin publishes metadata.
+TEST(AuthAuthorizationManagerTest, UsesTheDefaultEndpointsWhateverTheOpenIdLocationAnswers) {
+    for (const auto status : {http::status::unauthorized, http::status::method_not_allowed,
+                              http::status::internal_server_error}) {
+        SCOPED_TRACE(static_cast<int>(status));
+        asio::io_context io_ctx;
+        LoopbackServer server(io_ctx);
+        const auto base = server.base_url();
+        server.set_handler([status](const http::request<http::string_body>& request) {
+            const std::string target(request.target());
+            if (target == "/.well-known/openid-configuration") {
+                return status_response(status);
+            }
+            if (target == "/register") {
+                auto response = json_response({{"client_id", "registered-client"}});
+                response.result(http::status::created);
+                return response;
+            }
+            if (target == "/token") {
+                return json_response(token_document());
+            }
+            return status_response(http::status::not_found);
+        });
+        mcp_test::spawn_detached(io_ctx, server.serve(6));
+
+        auto config = legacy_config(base);
+        config.client_id.clear();
+        config.on_deprecation = [](const mcp::DeprecationNotice&) {};
+        ChallengeOutcome outcome;
+        mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+            mcp::auth::OAuthAuthorizationManager manager(
+                io_ctx.get_executor(), std::make_shared<mcp::auth::InMemoryTokenStore>(), config,
+                echoing_callback(nullptr));
+            outcome = co_await handle(manager, R"(Bearer realm="mcp")");
+            server.close();
+        });
+        io_ctx.run();
+
+        ASSERT_EQ(outcome.error, "");
+        EXPECT_TRUE(outcome.authorized);
+        ASSERT_TRUE(outcome.record.has_value());
+        EXPECT_EQ(outcome.record->issuer, base);
+        EXPECT_EQ(outcome.record->authorization_url.rfind(base + "/authorize?", 0), 0U);
+    }
+}
+
+// With the default endpoints no document names an issuer, so injected credentials bind to the
+// origin however the application spells it.
+TEST(AuthAuthorizationManagerTest, BindsInjectedCredentialsToTheOriginOfTheDefaultEndpoints) {
+    for (const std::string spelling : {"canonical", "slash", "upper"}) {
+        SCOPED_TRACE(spelling);
+        asio::io_context io_ctx;
+        LoopbackServer server(io_ctx);
+        const auto base = server.base_url();
+        server.set_handler([](const http::request<http::string_body>& request) {
+            if (std::string(request.target()) == "/token") {
+                return json_response(token_document());
+            }
+            return status_response(http::status::not_found);
+        });
+        mcp_test::spawn_detached(io_ctx, server.serve(6));
+
+        auto config = legacy_config(base);
+        config.client_secret = "injected-secret";
+        if (spelling == "canonical") {
+            config.client_issuer = base;
+        } else if (spelling == "slash") {
+            config.client_issuer = base + "/";
+        } else {
+            config.client_issuer = "HTTP" + base.substr(4);
+        }
+        ChallengeOutcome outcome;
+        mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+            mcp::auth::OAuthAuthorizationManager manager(
+                io_ctx.get_executor(), std::make_shared<mcp::auth::InMemoryTokenStore>(), config,
+                echoing_callback(nullptr));
+            outcome = co_await handle(manager, R"(Bearer realm="mcp")");
+            server.close();
+        });
+        io_ctx.run();
+
+        ASSERT_EQ(outcome.error, "");
+        EXPECT_TRUE(outcome.authorized);
+        ASSERT_TRUE(outcome.record.has_value());
+        EXPECT_EQ(outcome.record->client_id, config.client_id);
+    }
+}
+
+TEST(AuthAuthorizationManagerTest, DoesNotFallBackWhenTheFallbackIsOffOrTheMissIsNotAnAbsence) {
+    struct Case {
+        const char* name;
+        bool fallback;
+        std::string challenge;
+        http::status root_status;
+        std::size_t requests;
+    };
+    const std::vector<Case> cases{
+        {"fallback off", false, R"(Bearer realm="mcp")", http::status::not_found, 2},
+        {"server error", true, R"(Bearer realm="mcp")", http::status::internal_server_error, 2},
+        {"challenge url", true, R"(Bearer resource_metadata="{base}/custom/prm.json")",
+         http::status::not_found, 1},
+    };
+    for (const auto& entry : cases) {
+        SCOPED_TRACE(entry.name);
+        asio::io_context io_ctx;
+        LoopbackServer server(io_ctx);
+        const auto base = server.base_url();
+        server.set_handler([&entry](const http::request<http::string_body>& request) {
+            if (std::string(request.target()) == "/.well-known/oauth-protected-resource") {
+                return status_response(entry.root_status);
+            }
+            return status_response(http::status::not_found);
+        });
+        mcp_test::spawn_detached(io_ctx, server.serve(4));
+
+        auto config = legacy_config(base);
+        config.legacy_discovery_fallback = entry.fallback;
+        auto challenge = entry.challenge;
+        if (const auto at = challenge.find("{base}"); at != std::string::npos) {
+            challenge.replace(at, 6, base);
+        }
+        ChallengeOutcome outcome;
+        mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+            mcp::auth::OAuthAuthorizationManager manager(
+                io_ctx.get_executor(), std::make_shared<mcp::auth::InMemoryTokenStore>(), config,
+                echoing_callback(nullptr));
+            outcome = co_await handle(manager, challenge);
+            server.close();
+        });
+        io_ctx.run();
+
+        EXPECT_NE(outcome.error.find("Failed to discover protected resource metadata"),
+                  std::string::npos)
+            << outcome.error;
+        EXPECT_EQ(server.targets().size(), entry.requests);
+    }
+}
+
+TEST(AuthAuthorizationManagerTest, DoesNotFallBackWhenTheInjectedCredentialsBelongToAnotherOrigin) {
+    asio::io_context io_ctx;
+    LoopbackServer server(io_ctx);
+    const auto base = server.base_url();
+    server.set_handler([](const http::request<http::string_body>&) {
+        return status_response(http::status::not_found);
+    });
+    mcp_test::spawn_detached(io_ctx, server.serve(4));
+
+    auto config = legacy_config(base);
+    config.client_secret = "injected-secret";
+    config.client_issuer = "https://as.example.com";
+    ChallengeOutcome outcome;
+    mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+        mcp::auth::OAuthAuthorizationManager manager(io_ctx.get_executor(),
+                                                     std::make_shared<mcp::auth::InMemoryTokenStore>(),
+                                                     config, echoing_callback(nullptr));
+        outcome = co_await handle(manager, R"(Bearer realm="mcp")");
+        server.close();
+    });
+    io_ctx.run();
+
+    EXPECT_NE(outcome.error.find("Failed to discover protected resource metadata"), std::string::npos)
+        << outcome.error;
+    // Only the two protected resource locations: the origin's metadata is never asked for.
+    EXPECT_EQ(server.targets().size(), 2U);
+}
+
+TEST(AuthAuthorizationManagerTest, RefusesAnOriginsMetadataWhoseIssuerIsOnAnotherOrigin) {
+    for (const std::string suffix : {"https://as.example.com", ".attacker.test"}) {
+        SCOPED_TRACE(suffix);
+        asio::io_context io_ctx;
+        LoopbackServer server(io_ctx);
+        const auto base = server.base_url();
+        const auto issuer = suffix.front() == '.' ? base + suffix : suffix;
+        server.set_handler([&base, &issuer](const http::request<http::string_body>& request) {
+            if (std::string(request.target()) == "/.well-known/oauth-authorization-server") {
+                auto metadata = auth_server_metadata(base, false);
+                metadata["issuer"] = issuer;
+                return json_response(metadata);
+            }
+            return status_response(http::status::not_found);
+        });
+        mcp_test::spawn_detached(io_ctx, server.serve(4));
+
+        ChallengeOutcome outcome;
+        mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+            mcp::auth::OAuthAuthorizationManager manager(
+                io_ctx.get_executor(), std::make_shared<mcp::auth::InMemoryTokenStore>(),
+                legacy_config(base), echoing_callback(nullptr));
+            outcome = co_await handle(manager, R"(Bearer realm="mcp")");
+            server.close();
+        });
+        io_ctx.run();
+
+        EXPECT_NE(outcome.error.find("issuer does not identify the server"), std::string::npos)
+            << outcome.error;
+        EXPECT_EQ(server.targets().size(), 3U);
+    }
+}
+
+// The spelling of the scheme and host in server_url does not decide whether the origin's metadata
+// names it: the same server answers whichever way the application wrote its URL.
+TEST(AuthAuthorizationManagerTest, TakesAnOriginSpelledInUpperCaseForItself) {
+    struct Case {
+        const char* name;
+        std::string issuer_host;
+        std::string prefix;
+        bool accepted;
+    };
+    const std::vector<Case> cases{
+        {"lower-case issuer", "localhost", "", true},
+        {"lower-case issuer under a path", "localhost", "/oauth", true},
+        {"upper-case issuer", "LocalHost", "", true},
+        {"another host with the origin as its prefix", "localhost.attacker.test", "", false},
+        {"another host with the origin as its prefix, under a path", "localhost.attacker.test",
+         "/oauth", false},
+    };
+    for (const auto& entry : cases) {
+        SCOPED_TRACE(entry.name);
+        asio::io_context io_ctx;
+        LoopbackServer server(io_ctx);
+        const auto port = std::to_string(server.port());
+        const auto canonical = "http://localhost:" + port;
+        const auto issuer = "http://" + entry.issuer_host + ":" + port + entry.prefix;
+        server.set_handler([&](const http::request<http::string_body>& request) {
+            const std::string target(request.target());
+            if (target == "/.well-known/oauth-authorization-server") {
+                auto metadata = auth_server_metadata(issuer, false);
+                return json_response(metadata);
+            }
+            if (target == entry.prefix + "/token") {
+                return json_response(token_document());
+            }
+            return status_response(http::status::not_found);
+        });
+        mcp_test::spawn_detached(io_ctx, server.serve(4));
+
+        auto config = legacy_config(canonical);
+        config.server_url = "http://LOCALHOST:" + port + "/mcp";
+        config.host_resolver = [](std::string_view, std::string_view) {
+            return std::vector<std::string>{"127.0.0.1"};
+        };
+        ChallengeOutcome outcome;
+        mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+            mcp::auth::OAuthAuthorizationManager manager(
+                io_ctx.get_executor(), std::make_shared<mcp::auth::InMemoryTokenStore>(), config,
+                echoing_callback(nullptr));
+            outcome = co_await handle(manager, R"(Bearer realm="mcp")");
+            server.close();
+        });
+        io_ctx.run();
+
+        if (entry.accepted) {
+            ASSERT_EQ(outcome.error, "");
+            EXPECT_TRUE(outcome.authorized);
+            ASSERT_TRUE(outcome.record.has_value());
+            EXPECT_EQ(outcome.record->issuer, issuer);
+        } else {
+            EXPECT_NE(outcome.error.find("issuer does not identify the server"), std::string::npos)
+                << outcome.error;
+        }
+    }
+}
+
+TEST(AuthAuthorizationManagerTest, NamesTheProtocolRevisionWhenReadingAnOriginsMetadata) {
+    asio::io_context io_ctx;
+    LoopbackServer server(io_ctx);
+    const auto base = server.base_url();
+    server.set_handler([&base](const http::request<http::string_body>& request) {
+        const std::string target(request.target());
+        if (target == "/.well-known/oauth-authorization-server") {
+            return json_response(auth_server_metadata(base, false));
+        }
+        if (target == "/token") {
+            return json_response(token_document());
+        }
+        return status_response(http::status::not_found);
+    });
+    mcp_test::spawn_detached(io_ctx, server.serve(4));
+
+    ChallengeOutcome outcome;
+    mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+        mcp::auth::OAuthAuthorizationManager manager(io_ctx.get_executor(),
+                                                     std::make_shared<mcp::auth::InMemoryTokenStore>(),
+                                                     legacy_config(base), echoing_callback(nullptr));
+        outcome = co_await handle(manager, R"(Bearer realm="mcp")");
+        server.close();
+    });
+    io_ctx.run();
+
+    ASSERT_EQ(outcome.error, "");
+    const std::vector<std::string> expected_targets{
+        "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-authorization-server", "/token"};
+    ASSERT_EQ(server.targets(), expected_targets);
+    const std::vector<std::string> expected_versions{"", "", "2025-03-26", ""};
+    EXPECT_EQ(server.protocol_versions(), expected_versions);
+}
+
+// A guard that refuses the fallback says so, so that the two 404s are not all the application reads.
+TEST(AuthAuthorizationManagerTest, SaysWhenAGuardRefusedTheFallback) {
+    struct Case {
+        const char* name;
+        bool credentials_of_another_origin;
+        bool fallback;
+        const char* clause;
+    };
+    const std::vector<Case> cases{
+        {"fallback off", false, false, "legacy_discovery_fallback is false"},
+        {"credentials of another origin", true, true, "issuer on another origin"},
+    };
+    for (const auto& entry : cases) {
+        SCOPED_TRACE(entry.name);
+        asio::io_context io_ctx;
+        LoopbackServer server(io_ctx);
+        const auto base = server.base_url();
+        server.set_handler([](const http::request<http::string_body>&) {
+            return status_response(http::status::not_found);
+        });
+        mcp_test::spawn_detached(io_ctx, server.serve(4));
+
+        auto config = legacy_config(base);
+        config.legacy_discovery_fallback = entry.fallback;
+        if (entry.credentials_of_another_origin) {
+            config.client_secret = "injected-secret";
+            config.client_issuer = "https://as.example.com";
+        }
+        ChallengeOutcome outcome;
+        mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+            mcp::auth::OAuthAuthorizationManager manager(
+                io_ctx.get_executor(), std::make_shared<mcp::auth::InMemoryTokenStore>(), config,
+                echoing_callback(nullptr));
+            outcome = co_await handle(manager, R"(Bearer realm="mcp")");
+            server.close();
+        });
+        io_ctx.run();
+
+        EXPECT_NE(outcome.error.find("Failed to discover protected resource metadata"),
+                  std::string::npos)
+            << outcome.error;
+        EXPECT_NE(outcome.error.find("2025-03-26 discovery fallback was not tried"), std::string::npos)
+            << outcome.error;
+        EXPECT_NE(outcome.error.find(entry.clause), std::string::npos) << outcome.error;
+    }
+}
+
+// Once this manager has accepted a protected resource metadata document, a later 404 for it is a
+// server fault, not a sign of a 2025-03-26 server. A new manager has no such record.
+TEST(AuthAuthorizationManagerTest, StopsFallingBackOnceItAcceptedResourceMetadata) {
+    asio::io_context io_ctx;
+    LoopbackServer server(io_ctx);
+    const auto base = server.base_url();
+    bool publish = true;
+    server.set_handler([&base, &publish](const http::request<http::string_body>& request) {
+        const std::string target(request.target());
+        if (publish && target == "/.well-known/oauth-protected-resource/mcp") {
+            return json_response(
+                {{"resource", base + "/mcp"}, {"authorization_servers", json::array({base})}});
+        }
+        if (target == "/.well-known/oauth-authorization-server") {
+            return json_response(auth_server_metadata(base, false));
+        }
+        if (target == "/token") {
+            return json_response(token_document());
+        }
+        return status_response(http::status::not_found);
+    });
+    mcp_test::spawn_detached(io_ctx, server.serve(10));
+
+    const auto config = legacy_config(base);
+    auto store = std::make_shared<mcp::auth::InMemoryTokenStore>();
+    ChallengeOutcome first;
+    ChallengeOutcome second;
+    ChallengeOutcome fresh;
+    mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+        {
+            mcp::auth::OAuthAuthorizationManager manager(io_ctx.get_executor(), store, config,
+                                                         echoing_callback(nullptr));
+            first = co_await handle(manager, R"(Bearer realm="mcp")");
+            publish = false;
+            second = co_await handle(manager, R"(Bearer realm="mcp")");
+        }
+        mcp::auth::OAuthAuthorizationManager manager(io_ctx.get_executor(), store, config,
+                                                     echoing_callback(nullptr));
+        fresh = co_await handle(manager, R"(Bearer realm="mcp")");
+        server.close();
+    });
+    io_ctx.run();
+
+    ASSERT_EQ(first.error, "");
+    EXPECT_TRUE(first.authorized);
+    ASSERT_TRUE(first.record.has_value());
+    EXPECT_FALSE(first.record->legacy_discovery);
+    EXPECT_NE(second.error.find("Failed to discover protected resource metadata"), std::string::npos)
+        << second.error;
+    ASSERT_EQ(fresh.error, "");
+    EXPECT_TRUE(fresh.authorized);
+    ASSERT_TRUE(fresh.record.has_value());
+    EXPECT_TRUE(fresh.record->legacy_discovery);
+}
+
+// Nothing the fallback stands in for is cached: the next challenge reads the protected resource
+// metadata again and uses it once the server publishes it.
+TEST(AuthAuthorizationManagerTest, ReadsTheResourceMetadataAgainAfterAFallback) {
+    asio::io_context io_ctx;
+    LoopbackServer server(io_ctx);
+    const auto base = server.base_url();
+    bool publish = false;
+    server.set_handler([&base, &publish](const http::request<http::string_body>& request) {
+        const std::string target(request.target());
+        if (publish && target == "/.well-known/oauth-protected-resource/mcp") {
+            return json_response({{"resource", base + "/mcp"},
+                                  {"authorization_servers", json::array({base})},
+                                  {"scopes_supported", json::array({"mcp:read"})}});
+        }
+        if (target == "/.well-known/oauth-authorization-server") {
+            return json_response(auth_server_metadata(base, false));
+        }
+        if (target == "/token") {
+            return json_response(token_document());
+        }
+        return status_response(http::status::not_found);
+    });
+    mcp_test::spawn_detached(io_ctx, server.serve(10));
+
+    ChallengeOutcome first;
+    ChallengeOutcome second;
+    std::size_t first_requests = 0;
+    mcp_test::spawn_detached(io_ctx, [&]() -> mcp::Task<void> {
+        mcp::auth::OAuthAuthorizationManager manager(io_ctx.get_executor(),
+                                                     std::make_shared<mcp::auth::InMemoryTokenStore>(),
+                                                     legacy_config(base), echoing_callback(nullptr));
+        first = co_await handle(manager, R"(Bearer realm="mcp")");
+        first_requests = server.targets().size();
+        publish = true;
+        second = co_await handle(manager, R"(Bearer realm="mcp")");
+        server.close();
+    });
+    io_ctx.run();
+
+    ASSERT_EQ(first.error, "");
+    ASSERT_TRUE(first.record.has_value());
+    EXPECT_TRUE(first.record->legacy_discovery);
+    EXPECT_FALSE(first.record->scope.has_value());
+    ASSERT_EQ(second.error, "");
+    EXPECT_TRUE(second.authorized);
+    ASSERT_TRUE(second.record.has_value());
+    EXPECT_FALSE(second.record->legacy_discovery);
+    EXPECT_EQ(second.record->scope, "mcp:read");
+    ASSERT_GT(server.targets().size(), first_requests);
+    EXPECT_EQ(server.targets()[first_requests], "/.well-known/oauth-protected-resource/mcp");
+    EXPECT_TRUE(std::none_of(server.targets().begin() + static_cast<std::ptrdiff_t>(first_requests) + 1,
+                             server.targets().end(), is_protected_resource_target));
+}
+
 TEST(AuthAuthorizationManagerTest, RefreshesTheStoredTokenAfterAuthorization) {
     asio::io_context io_ctx;
     LoopbackServer server(io_ctx);
@@ -576,8 +1179,8 @@ TEST(AuthDiscoveryChallengeUrlTest, ChallengeSuppliedUrlSuppressesTheWellKnownFa
 
 namespace {
 
-/// An Authenticator written before the challenge hook existed: it overrides only the two original
-/// pure virtuals and must keep working unchanged.
+/// An Authenticator that overrides only the two original pure virtuals and not the challenge hook;
+/// it must keep working unchanged.
 class LegacyAuthenticator final : public mcp::auth::Authenticator {
    public:
     [[nodiscard]] std::string get_access_token() const override { return access_token_; }
@@ -668,8 +1271,7 @@ RefusalOutcome refuse_challenge(const std::string& challenge,
     for (const auto& origin : extra_origins) {
         config.policy.allowed_origins.push_back(origin);
     }
-    config.host_resolver = [&outcome](const std::string&,
-                                      const std::string&) -> std::vector<std::string> {
+    config.host_resolver = [&outcome](std::string_view, std::string_view) -> std::vector<std::string> {
         ++outcome.resolver_calls;
         return {"127.0.0.1"};
     };
@@ -750,11 +1352,10 @@ TEST(AuthMetadataSsrfTest, RefusesTheWholeAnswerWhenOneResolvedAddressIsBlocked)
         mcp::auth::OAuthHttpClient client(io_ctx.get_executor());
         auto policy = loopback_policy("http://localhost:" + std::to_string(canary.port()));
         client.set_metadata_policy(policy);
-        client.set_host_resolver(
-            [&](const std::string&, const std::string&) -> std::vector<std::string> {
-                ++resolver_calls;
-                return {"127.0.0.1", "169.254.169.254"};
-            });
+        client.set_host_resolver([&](std::string_view, std::string_view) -> std::vector<std::string> {
+            ++resolver_calls;
+            return {"127.0.0.1", "169.254.169.254"};
+        });
         try {
             (void)co_await client.get_json("http://localhost:" + std::to_string(canary.port()) +
                                            "/prm");
@@ -792,15 +1393,14 @@ TEST(AuthMetadataSsrfTest, PinsTheFirstResolutionSoRebindingCannotRedirectTheFet
         mcp::auth::OAuthHttpClient client(io_ctx.get_executor());
         client.set_metadata_policy(
             loopback_policy("http://localhost:" + std::to_string(server.port())));
-        client.set_host_resolver(
-            [&](const std::string&, const std::string&) -> std::vector<std::string> {
-                ++resolver_calls;
-                // A rebinding resolver: benign first, hostile on any later lookup.
-                if (resolver_calls == 1) {
-                    return {"127.0.0.1"};
-                }
-                return {"169.254.169.254"};
-            });
+        client.set_host_resolver([&](std::string_view, std::string_view) -> std::vector<std::string> {
+            ++resolver_calls;
+            // A rebinding resolver: benign first, hostile on any later lookup.
+            if (resolver_calls == 1) {
+                return {"127.0.0.1"};
+            }
+            return {"169.254.169.254"};
+        });
         const auto document =
             co_await client.get_json("http://localhost:" + std::to_string(server.port()) + "/prm");
         resolved_resource = document.at("resource").get<std::string>();
@@ -1447,7 +2047,7 @@ TEST(AuthChallengeReplayTest, AForbiddenChallengeWithoutInsufficientScopeIsNotAS
 namespace {
 
 /// Consent callback that records the scope of every authorization request it is asked to run.
-mcp::auth::AuthorizationCallback recording_callback(std::vector<std::string>* scopes) {
+mcp::auth::AuthorizationHandler recording_callback(std::vector<std::string>* scopes) {
     return [scopes](const mcp::auth::AuthorizationRequest& request)
                -> mcp::Task<mcp::auth::AuthorizationResponse> {
         scopes->push_back(request.scope.value_or(""));
@@ -1783,7 +2383,7 @@ StepUpOutcome run_step_up_scenario(
         mcp::auth::OAuthClientTransport transport(inner, manager);
         if (observer) {
             // Handed the number of prompts so far, to place the wait around the consent.
-            transport.set_interaction_observer([&](std::string_view key, bool waiting) {
+            transport.set_interaction_handler([&](std::string_view key, bool waiting) {
                 observer(key, waiting, outcome.requested_scopes.size());
             });
         }
@@ -2257,8 +2857,8 @@ TEST(AuthTransportCloseTest, AFollowerReportsItsOwnFlightsFailureNotALaterFlight
     mcp_test::spawn_detached(io_ctx, server.serve(6));
 
     // The first leader runs here, and so does the gate it parks on, so the gate is only ever
-    // touched from one strand. Expiring a timer from a thread that is not the one waiting on it is
-    // the very defect the single-flight timer had; the test must not reintroduce it.
+    // touched from one strand: expiring a timer from a thread other than the one waiting on it is
+    // a data race.
     auto leader_strand = asio::make_strand(io_ctx);
     auto follower_strand = asio::make_strand(io_ctx);
     asio::steady_timer leader_gate(leader_strand, asio::steady_timer::time_point::max());
@@ -2535,12 +3135,10 @@ TEST(AuthTransportCloseTest,
                                                                           config, callback);
     const std::string header = R"(Bearer resource_metadata=")" + base + R"(/prm")";
 
-    // A single follower racing a single close() call almost never lands in the gap between joining
-    // the flight and registering its wait: starting the runner thread, having it work through
-    // discovery and reach the callback, and then waking it again for one posted follower all take far
-    // longer than close()'s own few instructions. A burst of many followers, posted individually and
-    // racing the same close() call from a second thread with no synchronization, gives the same
-    // narrow window many independent chances to be hit in one test run instead of one.
+    // A single follower rarely lands in the gap between joining the flight and registering its wait,
+    // since the runner thread's start, discovery and wake-up take far longer than close()'s own few
+    // instructions. A burst of followers posted individually and racing the same close() call from a
+    // second thread gives that narrow window many chances per run.
     constexpr int follower_count = 200;
     std::vector<bool> follower_authorized(follower_count, false);
     std::vector<std::exception_ptr> follower_failure(follower_count);
@@ -2589,10 +3187,9 @@ TEST(AuthTransportCloseTest,
                 });
             });
         }
-        // Deliberately no synchronization beyond what the manager itself provides: this call races
-        // the followers' posts above from a second thread that is not running the io_context at all,
-        // which is exactly how close() is used in practice (an application thread tearing down a
-        // transport while the io_context spins elsewhere).
+        // No synchronization beyond the manager's own: this call races the followers' posts from a
+        // thread that does not run the io_context, as an application thread tearing down a transport
+        // does.
         manager->close();
     }
 
@@ -2995,7 +3592,7 @@ TEST(AuthTransportCloseTest, AbortBetweenResolutionAndConnectOpensNoConnection) 
 
     int resolver_calls = 0;
     auto* raw_client = client.get();
-    client->set_host_resolver([&resolver_calls, raw_client](const std::string&, const std::string&) {
+    client->set_host_resolver([&resolver_calls, raw_client](std::string_view, std::string_view) {
         ++resolver_calls;
         raw_client->abort_pending();
         return std::vector<std::string>{"127.0.0.1"};
@@ -3430,7 +4027,7 @@ CancelledCallerOutcome cancel_a_caller_mid_request(asio::cancellation_type type)
     client->set_metadata_policy(loopback_policy(base));
 
     asio::cancellation_signal cancel;
-    client->set_host_resolver([&cancel, type](const std::string&, const std::string&) {
+    client->set_host_resolver([&cancel, type](std::string_view, std::string_view) {
         cancel.emit(type);
         return std::vector<std::string>{"127.0.0.1"};
     });
@@ -3586,9 +4183,8 @@ TEST(AuthTransportCloseTest, ChallengeOnAClosedManagerThrowsFromTheAwaitNotFromT
     EXPECT_TRUE(requested_scopes.empty());
 }
 
-// Constructing a scope means dereferencing the client, so a null one faults in the constructor
-// rather than later. Nonsensical usage either way; the point is that it is refused the way the
-// sibling constructor refuses it, not that it segfaults.
+// Constructing a scope dereferences the client, so a null one is refused in the constructor, as the
+// sibling constructor refuses it, instead of faulting.
 TEST(AuthAuthenticatorConstructionTest, RefusesANullHttpClientInsteadOfFaulting) {
     auto store = std::make_shared<mcp::auth::InMemoryTokenStore>();
     mcp::auth::OAuthConfig config;
@@ -3723,11 +4319,10 @@ TEST(AuthHttpClientScopeRetentionTest, TheScopeAbortLatchIsReleasedByEveryChurne
         << "a scope's abort latch outlived the authenticator that owned it";
 }
 
-// OAuthAuthenticator takes its client by shared_ptr, which is an invitation to share one across
-// several servers, so close() must end only that authenticator's own scope. Latching the whole
-// client instead would disable every other holder, and silently: run_refresh() reports a failed
-// refresh as a plain `false`, so the survivor raises nothing and an application sees tokens
-// quietly stop renewing against a server it never closed.
+// OAuthAuthenticator takes its client by shared_ptr, so one client may be shared across several
+// servers and close() must end only that authenticator's own scope. Latching the whole client would
+// disable every other holder silently: run_refresh() reports a failed refresh as a plain `false`,
+// so the survivor raises nothing and its tokens stop renewing.
 TEST(AuthTransportCloseTest, ClosingOneAuthenticatorLeavesAnotherSharingTheSameClientWorking) {
     asio::io_context io_ctx;
     LoopbackServer server(io_ctx);
@@ -3751,7 +4346,7 @@ TEST(AuthTransportCloseTest, ClosingOneAuthenticatorLeavesAnotherSharingTheSameC
         store->store(server_url, stored);
     }
 
-    // One client, shared. This is the shape the constructor's signature invites.
+    // One client, shared.
     auto http_client = std::make_shared<mcp::auth::OAuthHttpClient>(io_ctx.get_executor());
     http_client->set_metadata_policy(loopback_policy(server.origin()));
 
@@ -4588,7 +5183,7 @@ namespace {
 /// Forwards to a manager, but closes the transport just before forwarding a challenge: a close()
 /// from another thread that lands after the write's own check and before the manager has
 /// registered the attempt, so close() finds nothing to cancel. With `forwards_cancel` false it
-/// keeps the default no-op cancel_pending(), as a wrapper written before that call existed would.
+/// keeps the default no-op cancel_pending(), as a wrapper that does not override it does.
 class CloseBeforeChallengeAuthenticator final : public mcp::auth::Authenticator {
    public:
     CloseBeforeChallengeAuthenticator(std::shared_ptr<mcp::auth::OAuthAuthorizationManager> manager,
@@ -5028,9 +5623,9 @@ TEST(AuthClientIdentityBindingTest, RefusesAnInjectedClientSecretThatNamesNoIssu
     EXPECT_FALSE(outcome.secret_seen_on_the_wire);
 }
 
-// The positive control, without which the two tests above would pass on a build that simply never
-// authorizes. A correctly bound secret still reaches the token endpoint it belongs to, and this is
-// also what proves the wire assertions above can observe a secret when one is really sent.
+// The positive control: the two tests above would pass on a build that never authorizes. A
+// correctly bound secret still reaches the token endpoint it belongs to, which shows the wire
+// assertions above can observe a secret when one is sent.
 TEST(AuthClientIdentityBindingTest, AuthorizesNormallyWhenTheInjectedSecretNamesItsOwnIssuer) {
     const auto outcome = try_injected_secret([](const std::string& base) { return base; });
 
@@ -5124,7 +5719,7 @@ namespace {
 ///
 /// `server_url` need not be reachable: the challenge always names the metadata location explicitly,
 /// so discovery never derives a fetch target from it. Only the `resource` comparison in
-/// RFC 9728 §3.3 validation reads it.
+/// RFC 9728 section 3.3 validation reads it.
 struct PrmResourceOutcome {
     bool authorized{false};
     bool threw{false};
@@ -5184,8 +5779,8 @@ PrmResourceOutcome try_prm_resource(const std::string& server_url, const std::st
 // `server_url` and the PRM `resource` value are only ever compared, never fetched, so a synthetic
 // origin exercises the comparison logic without any network dependency.
 
-// RFC 9728 §3.3: byte-exact match is always accepted, and the PRM's own value is what travels on
-// the authorization request (not a value substituted from config).
+// RFC 9728 section 3.3: byte-exact match is always accepted, and the PRM's own value is what
+// travels on the authorization request (not a value substituted from config).
 TEST(AuthProtectedResourceValidationTest, AcceptsAByteExactMatch) {
     const auto outcome = try_prm_resource("https://example.test/mcp", "https://example.test/mcp");
     EXPECT_FALSE(outcome.threw);
@@ -5221,8 +5816,8 @@ TEST(AuthProtectedResourceValidationTest, AcceptsATrailingSlashOnTheResourceAgai
     EXPECT_EQ(outcome.resolved_resource, "https://example.test/a/b/");
 }
 
-// The mirror of the above: a server URL that trails its path with `/` was already accepted against
-// a resource value that does not, and must remain so.
+// The mirror of the above: a server URL that trails its path with `/` is accepted against a
+// resource value that does not.
 TEST(AuthProtectedResourceValidationTest, AcceptsATrailingSlashOnTheServerAgainstAnEqualPath) {
     const auto outcome = try_prm_resource("https://example.test/a/b/", "https://example.test/a/b");
     EXPECT_FALSE(outcome.threw);
@@ -5291,8 +5886,8 @@ TEST(AuthProtectedResourceValidationTest, RejectsAResourceValueCarryingAQuery) {
     EXPECT_FALSE(outcome.authorized);
 }
 
-// RFC 9728 §2 makes `resource` a required PRM member. An empty value -- indistinguishable, once
-// parsed, from a PRM document that omits the member entirely -- must be rejected rather than
+// RFC 9728 section 2 makes `resource` a required PRM member. An empty value -- indistinguishable,
+// once parsed, from a PRM document that omits the member entirely -- must be rejected rather than
 // silently falling back to the configured server URL.
 TEST(AuthProtectedResourceValidationTest, RejectsAnEmptyPrmResource) {
     const auto outcome = try_prm_resource("https://example.test/mcp", "");
@@ -5469,9 +6064,8 @@ TEST(AuthAuthorizationConfigTest, RefusesShorthandCredentialsAlongsidePreRegiste
 // Rejecting the document is only half of it: it must not be cached either. A document that merely
 // parses must not reach the resource cache ahead of the identity check, or a refused document sits
 // planted under the challenge's own metadata URL for the full TTL and the next attempt is served
-// it without touching the network -- which is what makes an attacker-supplied document worth
-// planting. Discovery takes the caller's acceptance test and commits nothing the caller refuses,
-// so the request log is the evidence: two PRM fetches, not one.
+// it without touching the network. Discovery takes the caller's acceptance test and commits
+// nothing the caller refuses, so the request log is the evidence: two PRM fetches, not one.
 TEST(AuthProtectedResourceValidationTest, ARejectedProtectedResourceDocumentIsNotCached) {
     asio::io_context io_ctx;
     LoopbackServer server(io_ctx);
@@ -5604,8 +6198,7 @@ bool is_well_formed_utf8(const std::string& text) {
 // Peer-controlled text reaching a diagnostic message is a log-forging vector, and JSON is the sharp
 // edge: a metadata document is decoded before its fields are interpolated, so an issuer written
 // with `\r\n` escape sequences arrives as real control bytes. This one goes through
-// MetadataPolicyError, whose constructor now flattens its own message so that no throw site has to
-// remember to.
+// MetadataPolicyError, whose constructor flattens its own message so that no throw site has to.
 TEST(AuthDiagnosticsSanitizingTest, AnIssuerCarryingControlCharactersCannotForgeALogLine) {
     asio::io_context io_ctx;
     LoopbackServer server(io_ctx);
@@ -5661,10 +6254,10 @@ TEST(AuthDiagnosticsSanitizingTest, AnIssuerCarryingControlCharactersCannotForge
     EXPECT_EQ(failure.find('\r'), std::string::npos) << failure;
 }
 
-// The same property away from MetadataPolicyError, since sanitizing in that constructor covers only
-// the throw sites that go through it. An `error` on the authorization response is peer-controlled
-// too, and it is interpolated by validate_authorization_response() into the message run_challenge()
-// throws. Being issuer-authentic makes it trustworthy as to origin, not as to content.
+// The same property away from MetadataPolicyError, whose sanitizing covers only the throw sites that
+// go through it. An `error` on the authorization response is peer-controlled too, and
+// validate_authorization_response() interpolates it into the message run_challenge() throws. An
+// authentic issuer vouches for the origin, not the content.
 TEST(AuthDiagnosticsSanitizingTest, AnAuthorizationResponseErrorCannotForgeALogLine) {
     asio::io_context io_ctx;
     LoopbackServer server(io_ctx);
@@ -5794,8 +6387,7 @@ TEST(AuthDiagnosticsSanitizingTest, ATruncatedMultiByteIssuerStaysWellFormedUtf8
 }
 
 // The same guarantee for bytes that were never valid UTF-8 to begin with. A `Location` header is
-// raw bytes with no parser between it and the SDK, unlike a JSON document, so this is the input
-// class the truncation fix alone would not have covered.
+// raw bytes with no parser between it and the SDK, unlike a JSON document.
 TEST(AuthDiagnosticsSanitizingTest, IllFormedBytesAreReplacedRatherThanCopiedThrough) {
     // A lone continuation byte, a truncated three-byte lead, and a surrogate encoding: each is
     // ill-formed, and none is a control character, so the earlier assertions would all have passed.
@@ -5845,13 +6437,12 @@ std::string utf8_codepoint(std::uint32_t codepoint) {
 
 // Forgery without a line break. U+202E reverses the rendering of everything after it, so a peer
 // that gets one into a refusal message can make the message read as its opposite in a terminal or
-// a browser-based log viewer -- the same outcome U+2028/U+2029 were flattened to prevent, reached
-// without ending a line at all.
+// a browser-based log viewer: the outcome U+2028/U+2029 would cause, without ending a line.
 TEST(AuthDiagnosticsSanitizingTest, BidirectionalOverridesAreFlattenedToo) {
     // The bidi controls Unicode defines: the explicit embeddings and overrides (U+202A-U+202E),
     // the isolates (U+2066-U+2069) and all three implicit marks -- LRM (U+200E), RLM (U+200F) and
-    // ALM (U+061C). ALM is the one an enumeration reaches for last, because it sits in the Arabic
-    // block rather than beside the other two; it is the same class as RLM.
+    // ALM (U+061C). ALM sits in the Arabic block rather than beside the other two but is the same
+    // class as RLM.
     const std::vector<std::uint32_t> reordering = {0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066,
                                                    0x2067, 0x2068, 0x2069, 0x200E, 0x200F, 0x061C};
 
@@ -5918,14 +6509,8 @@ TEST(AuthDiagnosticsSanitizingTest, EveryIllFormedSequenceLengthIsReplaced) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Client against the real server.
-//
-// Every other test in this file drives LoopbackServer, whose answers were written alongside the
-// client, so it can never disagree with the client. The tests below stand up the shipped
-// StreamableHttpSessionManager and point the shipped OAuthAuthorizationManager at the challenge it
-// really emits.
-// ---------------------------------------------------------------------------
+// The tests below run the shipped StreamableHttpSessionManager and OAuthAuthorizationManager
+// against each other; the scripted answers of LoopbackServer cannot disagree with the client.
 
 namespace {
 
@@ -6024,7 +6609,7 @@ TEST(AuthClientServerPairingTest, ServerChallengeCarriesNoResourceMetadataSoDisc
         config.policy = loopback_policy(base);
         // Called once per exchange, so it counts the discovery requests the client had to
         // invent for itself.
-        config.host_resolver = [&](const std::string&, const std::string&) {
+        config.host_resolver = [&](std::string_view, std::string_view) {
             discovery_attempts.fetch_add(1);
             return std::vector<std::string>{"127.0.0.1"};
         };
@@ -6049,16 +6634,13 @@ TEST(AuthClientServerPairingTest, ServerChallengeCarriesNoResourceMetadataSoDisc
     EXPECT_EQ(challenge.www_authenticate.find("resource_metadata"), std::string::npos)
         << challenge.www_authenticate;
 
-    // Told nothing, the client does not give up: it falls back to guessing the well-known locations
-    // under the URL it was configured with, spends real requests on them, and only then fails. So the
-    // cost of the missing parameter is not one failed handshake, it is the client probing a server
-    // that never advertised anything.
+    // Without a `resource_metadata` parameter the client falls back to the well-known locations
+    // under its configured URL, spends real requests on them, and only then fails.
     EXPECT_GT(discovery_attempts.load(), 0)
         << "the client should have been driven to guess at well-known locations";
     EXPECT_FALSE(client_authorized)
         << "the client authorized against a challenge that names no metadata location";
-    // It reports the configured server URL, because that is all it ever had to go on; a compliant
-    // challenge would have named the document location instead.
+    // It reports the configured server URL; a compliant challenge names the document location.
     EXPECT_NE(client_failure.find("Failed to discover protected resource metadata"), std::string::npos)
         << client_failure;
     EXPECT_NE(client_failure.find("/mcp"), std::string::npos) << client_failure;
@@ -6070,9 +6652,8 @@ TEST(AuthClientServerPairingTest, ServerChallengeCarriesNoResourceMetadataSoDisc
 // A server that is told what resource it represents advertises where its metadata lives, so the
 // shipped client has somewhere to begin discovery.
 //
-// The seam stays guarded in both directions: the test above pins that a server configured with only a
-// validator sends the bare challenge, so the parameter cannot appear by accident, and this one fails
-// if it ever stops appearing when the metadata IS configured.
+// The test above pins that a server configured with only a validator sends the bare challenge; this
+// one fails if the parameter is missing when the metadata is configured.
 TEST(AuthClientServerPairingTest, ClientDiscoversAuthorizationFromTheServersOwnChallenge) {
     constexpr unsigned short port = 19212;
 
@@ -6133,7 +6714,7 @@ TEST(AuthHttpClientPolicyTest, APolicyInstalledMidExchangeDoesNotChangeTheRulesU
     // exact point rather than a race. On the first hop it swaps in a policy that allows nothing.
     std::atomic<int> resolver_calls{0};
     auto* raw_client = client.get();
-    client->set_host_resolver([&resolver_calls, raw_client](const std::string&, const std::string&) {
+    client->set_host_resolver([&resolver_calls, raw_client](std::string_view, std::string_view) {
         if (resolver_calls.fetch_add(1) == 0) {
             raw_client->set_metadata_policy(mcp::auth::MetadataFetchPolicy{});
         }
@@ -6163,9 +6744,9 @@ TEST(AuthHttpClientPolicyTest, APolicyInstalledMidExchangeDoesNotChangeTheRulesU
     EXPECT_GE(resolver_calls.load(), 2) << "both hops must have resolved for this to prove anything";
 }
 
-// The race itself. Its value is under ThreadSanitizer, where the unsynchronised version reports the
-// setters against the reads in run_get() and connect(); without a sanitizer it still asserts that
-// nothing hangs or crashes while a policy and a resolver are replaced under live requests.
+// Under ThreadSanitizer an unsynchronised version reports the setters against the reads in
+// run_get() and connect(); without a sanitizer it asserts that nothing hangs or crashes while a
+// policy and a resolver are replaced under live requests.
 TEST(AuthHttpClientPolicyTest, ReplacingThePolicyAndResolverUnderLiveRequestsIsSafe) {
     constexpr int io_thread_count = 4;
     constexpr int request_count = 60;
@@ -6189,8 +6770,8 @@ TEST(AuthHttpClientPolicyTest, ReplacingThePolicyAndResolverUnderLiveRequestsIsS
         runners.emplace_back([&io_ctx]() { io_ctx.run(); });
     }
 
-    // An application thread that keeps installing both, exactly as a direct user of this client
-    // might when its configuration changes. Every policy it installs is equivalent, so a request
+    // An application thread that keeps installing both, as a direct user of this client might when
+    // its configuration changes. Every policy it installs is equivalent, so a request
     // succeeds whichever one it pinned; what is under test is the concurrent write, not the outcome.
     std::thread writer([&]() {
         while (!stop_writing.load()) {
@@ -6479,7 +7060,7 @@ http::response<http::string_body> insufficient_scope_response(const std::string&
 ClientAuthRun run_client_auth(const mcp::ClientProtocol& protocol, const AuthorizedAnswer& answer,
                               const std::function<mcp::Task<void>(mcp::Client&, ClientAuthRun&)>& body,
                               const std::function<void(mcp::ClientOptions&)>& tune = nullptr,
-                              const mcp::auth::AuthorizationCallback& consent = nullptr,
+                              const mcp::auth::AuthorizationHandler& consent = nullptr,
                               int server_budget = 60, mcp::Client** client_slot = nullptr) {
     asio::io_context io_ctx;
     LoopbackServer server(io_ctx);
@@ -6732,7 +7313,7 @@ TEST(AuthModernClientTest, PinnedLegacyUnchanged) {
 namespace {
 
 /// A consent step that takes `duration` to answer, as a user reading a prompt does.
-mcp::auth::AuthorizationCallback slow_consent(std::chrono::milliseconds duration, int* prompts) {
+mcp::auth::AuthorizationHandler slow_consent(std::chrono::milliseconds duration, int* prompts) {
     return [duration, prompts](const mcp::auth::AuthorizationRequest& request)
                -> mcp::Task<mcp::auth::AuthorizationResponse> {
         ++*prompts;

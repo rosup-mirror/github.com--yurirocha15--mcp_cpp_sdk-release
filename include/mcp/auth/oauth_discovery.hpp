@@ -10,10 +10,23 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace mcp::auth {
+
+/**
+ * @brief Discovery found no document: every well-known location answered 404 or 410 itself.
+ *
+ * @details A 404 or 410 from a redirect target or from a `resource_metadata` URL a challenge named,
+ * and any other failure, throw a plain std::runtime_error.
+ */
+class MCP_API MetadataNotFoundError : public std::runtime_error {
+   public:
+    /** @param message Which document was looked for, and where. */
+    explicit MetadataNotFoundError(const std::string& message);
+};
 
 /**
  * @brief Metadata exposed by an OAuth protected resource.
@@ -80,7 +93,7 @@ struct CachedEntry {
  * or served from the cache. Throwing rejects it: the exception reaches the caller, no cache entry is
  * written, and discovery does not fall through to the next candidate URL.
  */
-using ProtectedResourceAcceptor = std::function<void(const ProtectedResourceMetadata&)>;
+using ProtectedResourceValidator = std::function<void(const ProtectedResourceMetadata&)>;
 
 /**
  * @brief Client for OAuth protected-resource and authorization-server discovery.
@@ -107,6 +120,7 @@ class MCP_API OAuthDiscoveryClient {
      *
      * @param resource_url Resource URL whose metadata should be resolved.
      * @return A task resolving to the discovered protected-resource metadata.
+     * @throws MetadataNotFoundError When every well-known location answered 404 or 410.
      */
     Task<ProtectedResourceMetadata> discover_protected_resource(const std::string& resource_url);
 
@@ -120,6 +134,7 @@ class MCP_API OAuthDiscoveryClient {
      *
      * @details When the challenge supplied a URL it is fetched and nothing else is tried. Otherwise
      * the well-known fallback runs, trying the path-based location before the root one.
+     * @throws MetadataNotFoundError When every well-known location answered 404 or 410.
      */
     Task<ProtectedResourceMetadata> discover_protected_resource(
         const std::string& resource_url, const std::optional<std::string>& challenge_metadata_url);
@@ -130,7 +145,7 @@ class MCP_API OAuthDiscoveryClient {
      * @param resource_url Resource URL whose metadata should be resolved.
      * @param challenge_metadata_url `resource_metadata` URL taken from a `WWW-Authenticate`
      *        challenge, when the challenge supplied one.
-     * @param accept Called with the document before it is returned or cached; throwing rejects it.
+     * @param validate Called with the document before it is returned or cached; throwing rejects it.
      * @return A task resolving to the discovered protected-resource metadata.
      *
      * @details Identical to the two-argument form except that nothing is written to the cache until
@@ -138,7 +153,7 @@ class MCP_API OAuthDiscoveryClient {
      */
     Task<ProtectedResourceMetadata> discover_protected_resource(
         const std::string& resource_url, const std::optional<std::string>& challenge_metadata_url,
-        ProtectedResourceAcceptor accept);
+        ProtectedResourceValidator validate);
 
     /**
      * @brief Drop the cached protected-resource metadata for one resource.
@@ -159,8 +174,23 @@ class MCP_API OAuthDiscoveryClient {
      *
      * @param issuer_url Issuer URL or base URL of the authorization server.
      * @return A task resolving to the discovered authorization-server metadata.
+     * @throws MetadataNotFoundError When every well-known location answered 404 or 410.
      */
     Task<AuthServerMetadata> discover_auth_server(const std::string& issuer_url);
+
+    /**
+     * @brief Discover metadata for an authorization server, naming a protocol revision.
+     *
+     * @param issuer_url Issuer URL or base URL of the authorization server.
+     * @param protocol_version `MCP-Protocol-Version` header value for every metadata request.
+     *        Under 2025-03-26 the RFC 8414 location alone decides whether the server publishes
+     *        metadata, as that revision specifies.
+     * @return A task resolving to the discovered authorization-server metadata.
+     * @throws MetadataNotFoundError When every well-known location answered 404 or 410, or under
+     *         2025-03-26 when the RFC 8414 location did and no location gave a document.
+     */
+    Task<AuthServerMetadata> discover_auth_server(const std::string& issuer_url,
+                                                  const std::string& protocol_version);
 
     /**
      * @brief Clear all cached discovery metadata.

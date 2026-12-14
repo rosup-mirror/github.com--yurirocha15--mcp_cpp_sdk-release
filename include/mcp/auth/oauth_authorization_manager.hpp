@@ -7,6 +7,7 @@
 #include <mcp/auth/oauth_http_client.hpp>
 #include <mcp/auth/token_store.hpp>
 #include <mcp/core/async_fwd.hpp>
+#include <mcp/core/deprecation.hpp>
 #include <mcp/core/executor.hpp>
 #include <mcp/core/export.hpp>
 #include <mcp/transport/proxy.hpp>
@@ -27,7 +28,7 @@ namespace mcp::auth {
  * unsolicited listener; carrying the user agent to the authorization endpoint and collecting the
  * redirect is entirely the application's responsibility.
  */
-using AuthorizationCallback = std::function<Task<AuthorizationResponse>(const AuthorizationRequest&)>;
+using AuthorizationHandler = std::function<Task<AuthorizationResponse>(const AuthorizationRequest&)>;
 
 /**
  * @brief Configuration for challenge-driven OAuth authorization.
@@ -66,6 +67,21 @@ struct OAuthAuthorizationConfig {
     /// TLS settings for authorization servers; null uses the system's certificate authorities.
     std::shared_ptr<const TlsClientContext> tls;
     ProxyOptions proxy;  ///< Proxy for discovery and token requests; none by default.
+    /// When every well-known protected resource metadata location answers 404 or 410, take the
+    /// origin of `server_url` for the authorization server, as revision 2025-03-26 does. Its
+    /// metadata may name an issuer under a path of the origin; without metadata the endpoints
+    /// default to `/authorize`, `/token` and `/register` there. Every path on the origin then
+    /// shares that authorization server, and AuthorizationRequest::legacy_discovery is set. The
+    /// origin publishes no metadata when `/.well-known/oauth-authorization-server` answers 404 or
+    /// 410 and `/.well-known/openid-configuration` gives no document, whatever its status. The
+    /// default endpoints name no issuer, so injected credentials bind to the origin however their
+    /// issuer is spelled, and the issuer reported is the spelling of the credentials. Not
+    /// used once this manager has accepted a protected resource metadata document, when the
+    /// challenge named a `resource_metadata` URL, or when the injected credentials name an issuer
+    /// on another origin. False refuses such servers.
+    bool legacy_discovery_fallback{true};
+    /// Receives the notice when this manager first registers a client dynamically.
+    DeprecationHandler on_deprecation;
 };
 
 /**
@@ -85,13 +101,13 @@ class MCP_API OAuthAuthorizationManager : public Authenticator {
      * @param executor Executor used for asynchronous operations.
      * @param token_store Storage for the acquired access token.
      * @param config Client identity, redirect URI and outbound-request policy.
-     * @param callback Application consent step invoked once per authorization attempt.
+     * @param handler Application consent step invoked once per authorization attempt.
      * @throws std::invalid_argument When @p token_store or @p callback is empty, or when @p config
      *         sets `client_id`, `client_secret` or `client_issuer` together with
      *         `client_identity.pre_registered`.
      */
     OAuthAuthorizationManager(const Executor& executor, std::shared_ptr<TokenStore> token_store,
-                              OAuthAuthorizationConfig config, AuthorizationCallback callback);
+                              OAuthAuthorizationConfig config, AuthorizationHandler handler);
 
     /**
      * @brief Return the stored access token without network I/O.

@@ -4,9 +4,7 @@ Older Protocol Revisions
 The SDK serves protocol revision 2026-07-28 and the revisions 2025-11-25,
 2025-06-18, 2025-03-26 and 2024-11-05. A session of the older revisions starts
 with an ``initialize`` request, so the SDK calls them the legacy era; 2026-07-28
-is the modern era (see :doc:`/concepts/protocol`). This guide shows how to keep
-speaking a legacy revision from a client, how to limit what a server serves,
-and what differs in a legacy session.
+is the modern era (see :doc:`/concepts/protocol`).
 
 By default nothing needs to change. A ``Server`` serves both eras on the same
 transport, and a ``Client`` detects the era of the server it connects to.
@@ -69,12 +67,12 @@ particular:
   ``set_roots()`` before ``connect()`` so that the roots capability is
   advertised.
 * ``Client::ping()`` works.
-* The server's log level is set with ``logging/setLevel``. ``RequestOptions::log_level``
-  has no effect.
+* The server's log level is set with ``logging/setLevel``, which
+  ``Client::set_log_level()`` sends. ``RequestOptions::log_level`` has no effect.
 * ``resources/subscribe`` and ``resources/unsubscribe`` work, and the server's
-  ``on_subscribe()`` and ``on_unsubscribe()`` callbacks run for them. The
-  ``Client`` has no helper for them: send the request with ``send_request()``,
-  as ``examples/features/legacy_protocols.cpp`` does.
+  ``on_subscribe()`` and ``on_unsubscribe()`` callbacks run for them.
+  ``Client::subscribe_resource()`` and ``Client::unsubscribe_resource()`` send
+  them, as ``examples/features/legacy_protocols.cpp`` does.
 * ``Client::listen()`` is not available and throws ``McpError`` with
   ``g_METHOD_NOT_FOUND``.
 * Server requests to the client (elicitation, sampling, roots) are real
@@ -110,6 +108,30 @@ modern session the client does not send ``initialize``, ``ping``,
 all: the call throws ``McpError`` with ``g_METHOD_NOT_FOUND`` and a message that
 names the protocol version.
 
+In a legacy session they are ordinary client calls: coroutines in async mode,
+and ``client.sync().ping()``, ``client.sync().subscribe_resource()`` and so on in
+sync mode. ``set_log_level()`` is deprecated with logging itself (see
+:doc:`deprecations`). The server's ``on_subscribe()`` and ``on_unsubscribe()``
+callbacks see each subscription:
+
+.. literalinclude:: ../../examples/features/legacy_protocols.cpp
+   :language: cpp
+   :start-after: docs-begin: legacy-subscribe
+   :end-before: docs-end: legacy-subscribe
+   :dedent: 4
+
+.. literalinclude:: ../../examples/features/legacy_protocols.cpp
+   :language: cpp
+   :start-after: docs-begin: legacy-unsubscribe
+   :end-before: docs-end: legacy-unsubscribe
+   :dedent: 4
+
+.. literalinclude:: ../../examples/features/legacy_protocols.cpp
+   :language: cpp
+   :start-after: docs-begin: legacy-set-level
+   :end-before: docs-end: legacy-set-level
+   :dedent: 4
+
 Limiting the Protocols a Server Serves
 --------------------------------------
 
@@ -143,7 +165,8 @@ server serves:
    server.set_protocol_policy(recent);
 
 Set the policy before the server serves its first request.
-``set_protocol_policy()`` throws ``std::logic_error`` afterwards, and
+``set_protocol_policy()`` throws ``std::logic_error`` afterwards for a policy that
+differs from the one in effect, and
 ``std::invalid_argument`` for a policy that serves neither era, serves legacy
 clients with an empty ``legacy_versions``, or names a version that is not a
 legacy one (``ServerProtocolPolicy::validate()`` makes the same check).

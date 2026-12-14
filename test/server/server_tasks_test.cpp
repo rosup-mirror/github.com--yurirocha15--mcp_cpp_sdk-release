@@ -292,7 +292,7 @@ class TasksTest : public ::testing::Test {
     }
 
     void enable(mcp::TaskOptions options = {}) {
-        options.warning_handler = [this](const std::string& text) { warnings_.push_back(text); };
+        options.on_warning = [this](std::string_view text) { warnings_.emplace_back(text); };
         server_->enable_tasks(std::move(options));
         server_->set_handler_executor(io_ctx_.get_executor());
         for (const auto* name :
@@ -375,8 +375,6 @@ class TasksTest : public ::testing::Test {
     }
 };
 
-// ---- negotiation -------------------------------------------------------------------------------
-
 TEST_F(TasksTest, DiscoverDoesNotAdvertiseTheExtensionUntilEnabled) {
     json answer;
     run([&]() -> mcp::Task<void> {
@@ -457,7 +455,7 @@ TEST_F(TasksTest, AModeSetBeforeTasksAreEnabledTakesEffect) {
     server_->set_handler_executor(io_ctx_.get_executor());
     EXPECT_NO_THROW(server_->set_tool_task_mode("echo", mcp::ToolTaskMode::eAuto));
     mcp::TaskOptions options;
-    options.warning_handler = [this](const std::string& text) { warnings_.push_back(text); };
+    options.on_warning = [this](std::string_view text) { warnings_.emplace_back(text); };
     server_->enable_tasks(options);
     json response;
     run([&]() -> mcp::Task<void> {
@@ -479,7 +477,7 @@ TEST_F(TasksTest, TasksCannotBeEnabledOnceTheServerServes) {
 
 TEST_F(TasksTest, ATaskToolWithoutAHandlerExecutorWarns) {
     mcp::TaskOptions options;
-    options.warning_handler = [this](const std::string& text) { warnings_.push_back(text); };
+    options.on_warning = [this](std::string_view text) { warnings_.emplace_back(text); };
     server_->enable_tasks(options);
     server_->set_tool_task_mode("echo", mcp::ToolTaskMode::eNever);
     EXPECT_TRUE(warnings_.empty());
@@ -492,8 +490,6 @@ TEST_F(TasksTest, ATaskToolWithoutAHandlerExecutorWarns) {
     server_->set_tool_task_mode("gated", mcp::ToolTaskMode::eAuto);
     EXPECT_EQ(warnings_.size(), 1u);
 }
-
-// ---- creation ----------------------------------------------------------------------------------
 
 TEST_F(TasksTest, ADeclaringClientGetsATaskHandle) {
     mcp::TaskOptions options;
@@ -624,8 +620,6 @@ TEST_F(TasksTest, TheRemovedCoreTaskMethodsStayUnknown) {
     }
 }
 
-// ---- polling -----------------------------------------------------------------------------------
-
 TEST_F(TasksTest, ATaskIsFindableAtOnceAndCompletesWithTheToolResult) {
     enable();
     json working;
@@ -752,8 +746,6 @@ TEST_F(TasksTest, ATaskRunsOnTheHandlerExecutor) {
     pool.join();
 }
 
-// ---- errors and gating -------------------------------------------------------------------------
-
 TEST_F(TasksTest, TheTaskMethodsNeedTheDeclaredExtension) {
     enable();
     std::vector<json> answers;
@@ -818,8 +810,6 @@ TEST_F(TasksTest, MalformedTaskRequestsAreInvalidParams) {
     }
 }
 
-// ---- principals --------------------------------------------------------------------------------
-
 TEST_F(TasksTest, ATaskBelongsToThePrincipalThatStartedIt) {
     enable();
     std::vector<json> foreign;
@@ -858,8 +848,6 @@ TEST_F(TasksTest, AnAnonymousCallerCanUseItsOwnTasks) {
     });
     EXPECT_EQ(completed["status"], "completed");
 }
-
-// ---- cancellation ------------------------------------------------------------------------------
 
 TEST_F(TasksTest, CancellingAcknowledgesAndStopsTheHandler) {
     enable();
@@ -915,8 +903,6 @@ TEST_F(TasksTest, CancellationDoesNotUseTheCancelledNotification) {
     });
     EXPECT_EQ(after["status"], "working");
 }
-
-// ---- input -------------------------------------------------------------------------------------
 
 TEST_F(TasksTest, ATaskAsksForInputThroughItsInputRequests) {
     enable();
@@ -1106,8 +1092,6 @@ TEST_F(TasksTest, CancellingATaskThatWaitsForInputRecordsNoFailure) {
     EXPECT_EQ(after["status"], "cancelled") << after;
     EXPECT_EQ(store->fails.load(), 0);
 }
-
-// ---- store -------------------------------------------------------------------------------------
 
 TEST_F(TasksTest, TheServerKeepsItsTasksInTheStoreItIsGiven) {
     auto store = std::make_shared<CountingStore>();
@@ -1315,8 +1299,6 @@ TEST_F(TasksTest, DestroyingTheServerCancelsARunningTask) {
     });
 }
 
-// ---- task preparation --------------------------------------------------------------------------
-
 /// @p request retried with @p state and @p responses under a new id.
 json retried(json request, const json& id, const json& state, json responses) {
     request["id"] = id;
@@ -1444,7 +1426,7 @@ TEST_F(TasksTest, ATaskPreparationIsNotCalledWhenARequiredToolRefusesTheClient) 
 // the exception it throws for that is internal to the library.
 TEST_F(TasksTest, MiddlewareCanRejectATaskPreparation) {
     server_->use(
-        mcp::auth::make_auth_middleware([](const std::string&) -> mcp::Task<bool> { co_return true; }));
+        mcp::auth::make_auth_middleware([](std::string_view) -> mcp::Task<bool> { co_return true; }));
     prepare(asking_preparation());
     auto store = std::make_shared<CountingStore>();
     mcp::TaskOptions options;
@@ -1674,8 +1656,6 @@ TEST_F(TasksTest, ATaskPreparationCannotChangeOnceTheServerServes) {
                      }),
                  std::logic_error);
 }
-
-// ---- notifications over subscriptions/listen ---------------------------------------------------
 
 class TaskListen : public TasksTest {
    protected:

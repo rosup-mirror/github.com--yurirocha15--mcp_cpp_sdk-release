@@ -2,12 +2,15 @@
 
 #include <mcp/core/export.hpp>
 #include <mcp/protocol/protocol.hpp>
+#include <mcp/transport/http_types.hpp>
 #include <mcp/transport/proxy.hpp>
 #include <mcp/transport/tls.hpp>
 #include <mcp/transport/transport.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <functional>
+#include <map>
 #include <mcp/core/executor.hpp>
 #include <memory>
 #include <stdexcept>
@@ -62,8 +65,8 @@ class MCP_API HttpStatusError : public std::runtime_error {
  * GET that names its last event.
  *
  * An exchange goes on a connection that an earlier one read to the end, when the server left it
- * open. Up to four such connections are kept; one that sat idle for 90 seconds, or that the server
- * has closed, is not used again.
+ * open. Up to four such connections are kept, or as many as set_max_idle_connections() says; one
+ * that sat idle for 90 seconds, or that the server has closed, is not used again.
  */
 class MCP_API HttpClientTransport final : public ITransport {
    public:
@@ -128,19 +131,47 @@ class MCP_API HttpClientTransport final : public ITransport {
      * request already running keeps its provider and the next one picks up the new value. With an
      * `http://` URL whose host is not a loopback one, the warning handler is told once that tokens
      * travel without TLS.
+     *
+     * @throws std::invalid_argument If @p provider is set while the custom headers hold
+     *         Authorization (see set_custom_headers()).
      */
-    void set_bearer_token_provider(std::function<std::string()> provider);
+    void set_bearer_token_provider(BearerTokenProvider provider);
+
+    /**
+     * @brief Send headers of the application's own, such as an API key or tracing headers, on
+     *        every request to the server.
+     *
+     * @details They go on each POST, on the GET event streams and their resumes, and on the
+     * session's DELETE at close(), but not on the CONNECT that opens a tunnel through a proxy. Safe
+     * to call at any time, as set_bearer_token_provider() is: a request and the resumes of its
+     * stream keep the headers set when it started, and the session's GET stream keeps those it was
+     * first opened with.
+     *
+     * @param headers Names and values; each call replaces the headers of the last one, and an
+     *        empty map sends none.
+     * @throws std::invalid_argument If a name is not an RFC 9110 token, is one the transport sets
+     *         itself, that frames the message or that asks for what it does not do (Host,
+     *         Content-Length, Content-Type, Transfer-Encoding, Connection, Expect, Accept,
+     *         Accept-Encoding, Cache-Control, Proxy-Authorization, MCP-Protocol-Version,
+     *         Mcp-Session-Id, Last-Event-ID, Mcp-Method, Mcp-Name, or one starting with
+     *         Mcp-Param-, in any case), or differs from another only in case; if a value holds a
+     *         control character other than horizontal tab; if a name or value is longer than
+     *         65533 bytes; or if the headers hold Authorization while a bearer token provider is
+     *         set. The headers set before stay then.
+     */
+    void set_custom_headers(std::map<std::string, std::string> headers);
 
     /**
      * @brief Configure a receiver for warnings about the connection and what the server sent.
      *
      * A tool whose `x-mcp-header` annotations break the rules of the Streamable HTTP specification
      * is left out of the result of tools/list when the client speaks protocol revision 2026-07-28;
-     * the handler is told which tool and why, on the transport's executor. A bearer token provider
-     * on an `http://` URL whose host is not a loopback one gets one warning, on the thread that
-     * starts the first request. The handler must not block.
+     * the handler is told which tool and why, on the transport's executor. A bearer token provider,
+     * or an Authorization custom header, on an `http://` URL whose host is not a loopback one gets
+     * one warning, on the thread that starts the first request that sends it. The handler must not
+     * block.
      */
-    void set_warning_handler(std::function<void(const std::string&)> handler);
+    void set_warning_handler(WarningHandler handler);
 
     /**
      * @brief Limit the wait for the response to a request sent to a server of an older protocol.
@@ -151,6 +182,31 @@ class MCP_API HttpClientTransport final : public ITransport {
      * revision 2026-07-28 have no such limit.
      */
     void set_response_timeout(std::chrono::milliseconds timeout);
+
+    /**
+     * @brief Set the largest message the transport accepts from the server, in bytes.
+     *
+     * @details The limit applies to a JSON response body, the data of one SSE event and one SSE
+     * line. The answers to initialize and notifications/initialized are read whole, so the limit
+     * counts their whole body, an SSE answer's framing included. A larger message fails the
+     * request with a TransportError of kind eProtocol. Safe to call at any time: a read already
+     * started keeps the limit it started with.
+     *
+     * @param bytes The default is 16 MiB; zero accepts only empty bodies.
+     */
+    void set_max_message_bytes(std::size_t bytes);
+
+    /**
+     * @brief Set how many connections the transport keeps open for later exchanges.
+     *
+     * @details A connection an exchange read to the end, which the server left open, waits for
+     * the next exchange; past this many the oldest one is closed. A client with more requests in
+     * flight at once than it keeps connections opens a new one for each request over the count.
+     * Safe to call at any time; connections over a lower count are closed at once.
+     *
+     * @param count The default is 4; zero keeps none.
+     */
+    void set_max_idle_connections(std::size_t count);
 
     /**
      * @brief Use these TLS settings for the connections opened from now on.

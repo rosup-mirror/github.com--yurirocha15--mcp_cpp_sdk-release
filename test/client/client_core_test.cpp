@@ -282,7 +282,7 @@ class ReportsFromAnotherThreadTransport final : public mcp::ITransport {
         read_signal_.expires_at(std::chrono::steady_clock::time_point::max());
     }
 
-    void set_interaction_observer(InteractionObserver observer) override {
+    void set_interaction_handler(InteractionHandler observer) override {
         observer_ = std::move(observer);
     }
 
@@ -342,7 +342,7 @@ class ReportsFromAnotherThreadTransport final : public mcp::ITransport {
     boost::asio::any_io_executor executor_;
     boost::asio::steady_timer read_signal_;
     std::chrono::milliseconds wait_;
-    InteractionObserver observer_;
+    InteractionHandler observer_;
     std::queue<std::string> incoming_;
     bool closed_{false};
 };
@@ -695,6 +695,49 @@ TEST_F(ClientCoreTest, MultipleRequestsDispatchCorrectly) {
     EXPECT_EQ(client.pending_request_count(), 0);
 }
 
+TEST_F(ClientCoreTest, ALargeResultOfManySmallValuesArrivesWhole) {
+    nlohmann::json expected = {{"values", nlohmann::json::array()}, {"rows", nlohmann::json::array()}};
+    for (int value = 0; value < 100000; ++value) {
+        expected["values"].push_back(value);
+    }
+    for (int row = 0; row < 1000; ++row) {
+        expected["rows"].push_back({{"row", row}, {"name", "row-" + std::to_string(row)}});
+    }
+
+    auto transport = std::make_shared<ScriptedTransport>(io_ctx_.get_executor());
+    auto* raw_transport = transport.get();
+    raw_transport->set_on_write([raw_transport, &expected](std::string_view msg) {
+        auto json_msg = nlohmann::json::parse(msg);
+        if (json_msg.contains("id")) {
+            auto id = json_msg["id"].get<std::string>();
+            const auto& answer =
+                json_msg.value("method", "") == "initialize" ? make_initialize_result() : expected;
+            raw_transport->enqueue_message(make_result_response(id, answer).dump());
+        }
+    });
+
+    mcp::Client client(transport, io_ctx_.get_executor(), legacy_client_options());
+
+    nlohmann::json first;
+    nlohmann::json second;
+    mcp_test::spawn_detached(io_ctx_, [&]() -> mcp::Task<void> {
+        mcp::Implementation info;
+        info.name = "test-client";
+        info.version = "0.1";
+        co_await client.connect(std::move(info), mcp::ClientCapabilities{});
+
+        first = co_await client.send_request("test/large", std::nullopt);
+        second = co_await client.send_request("test/large", std::nullopt);
+        raw_transport->close();
+    });
+
+    io_ctx_.run();
+
+    EXPECT_EQ(first, expected);
+    EXPECT_EQ(second, expected);
+    EXPECT_EQ(client.pending_request_count(), 0);
+}
+
 TEST_F(ClientCoreTest, ReadLoopIgnoresServerNotifications) {
     auto transport = std::make_shared<ScriptedTransport>(io_ctx_.get_executor());
     auto* raw_transport = transport.get();
@@ -899,6 +942,40 @@ TEST_F(ClientCoreTest, PingSendsRequestAndReceivesResponse) {
 
     EXPECT_TRUE(ping_completed);
     EXPECT_EQ(client.pending_request_count(), 0);
+}
+
+// A request that fails because the server ended the connection leaves the client closed for good.
+TEST_F(ClientCoreTest, AClientWhoseServerEndedTheConnectionIsClosed) {
+    auto transport = std::make_shared<ScriptedTransport>(io_ctx_.get_executor());
+    auto* raw_transport = transport.get();
+    raw_transport->set_on_write([raw_transport](std::string_view msg) {
+        const auto json_msg = nlohmann::json::parse(msg);
+        if (json_msg.value("method", "") == "initialize") {
+            raw_transport->enqueue_message(
+                make_result_response(json_msg["id"].get<std::string>(), make_initialize_result())
+                    .dump());
+        }
+    });
+    mcp::Client client(transport, io_ctx_.get_executor(), legacy_client_options());
+
+    bool closed_while_connected = true;
+    std::optional<int> ping_code;
+    mcp_test::spawn_detached(io_ctx_, [&]() -> mcp::Task<void> {
+        co_await client.connect("test-client", "0.1");
+        closed_while_connected = client.is_closed();
+        raw_transport->close();
+        try {
+            co_await client.ping();
+        } catch (const mcp::McpError& error) {
+            ping_code = error.code();
+        }
+    });
+
+    io_ctx_.run();
+
+    EXPECT_FALSE(closed_while_connected);
+    EXPECT_EQ(ping_code, mcp::constants::jsonrpc::g_CONNECTION_CLOSED);
+    EXPECT_TRUE(client.is_closed());
 }
 
 TEST_F(ClientCoreTest, RequestTimeoutThrowsStructuredMcpError) {
@@ -1332,10 +1409,8 @@ namespace {
 // Drives a request the peer answers with a JSON-RPC error object, and reports what the client
 // raised.
 //
-// This is the shortest path there is from a peer's bytes to an application's log. `error.message`
-// is deserialized verbatim off the wire (`json_message.at("error").get<Error>()`), carried into
-// McpError, and interpolated into what(). No OAuth, no discovery, no metadata document: an
-// ordinary error response to an ordinary request.
+// `error.message` is deserialized verbatim off the wire (`json_message.at("error").get<Error>()`),
+// carried into McpError, and interpolated into what().
 struct PeerErrorOutcome {
     bool threw{false};
     int code{0};
@@ -1359,8 +1434,7 @@ PeerErrorOutcome send_request_against_peer_error(boost::asio::io_context& io_ctx
             return;
         }
         // The message travels as JSON, so CR/LF written here arrive at the client as real control
-        // bytes rather than as the two-character escapes: the encoder escapes them, the decoder
-        // turns them back. That decode is what makes a parsed field sharper than raw wire bytes.
+        // bytes: the encoder escapes them and the decoder turns them back.
         raw_transport->enqueue_message(
             make_error_response(id, mcp::constants::jsonrpc::g_INTERNAL_ERROR, peer_message).dump());
     });
@@ -1418,7 +1492,7 @@ TEST_F(ClientCoreTest, PeerErrorDiagnosticFlattensThePeerChosenMessage) {
     EXPECT_EQ(outcome.what.find("\xe2\x80\xae"), std::string::npos)
         << "actual what(): " << outcome.what;
 
-    // The split, and it is the point: what() is a diagnostic and is sanitized; error() and the
+    // The split: what() is a diagnostic and is sanitized; error() and the
     // message() it exposes are structured protocol data a caller may compare or re-encode, so they
     // must come back exactly as the peer sent them. Sanitizing those instead would silently change
     // what an application matches on.
@@ -1451,10 +1525,9 @@ namespace {
 // Drives two requests over one session. The peer answers the first with a caller-supplied burst of
 // messages and the second normally.
 //
-// The second request is the whole point: it separates a failure confined to one message from a
-// failure that took the session down with it. A client that survives a message it cannot use fails
-// at most the first request; a client that does not fails the second too, and every request after
-// it, for the life of the connection.
+// The second request separates a failure confined to one message from one that took the session
+// down: a client that survives a message it cannot use fails at most the first request, and one
+// that does not fails every request after it.
 struct SecondRequestOutcome {
     bool first_threw{false};
     int first_code{0};
@@ -1613,7 +1686,7 @@ TEST_F(ClientCoreTest, PeerRequestWithUnusableIdDoesNotStopReadLoop) {
 // `result` and `error` are not symmetric. A null `result` is a legitimate empty result, but a null
 // `error` is the absence of an error -- so selecting on presence alone reads a successful response
 // as one carrying both members, and rejects it. The request completes, so nothing hangs and nothing
-// times out; the caller is simply handed a protocol violation in place of the result that arrived.
+// times out; the caller gets a protocol violation in place of the result that arrived.
 //
 // The second request is the control: the same response without the null member.
 TEST_F(ClientCoreTest, ResultWithNullErrorMemberIsNotAProtocolViolation) {
@@ -1677,6 +1750,64 @@ TEST_F(ClientCoreTest, MessagesThatAreNotJsonRpcTwoAreReportedAndDropped) {
     for (const auto& reported : outcome.reported) {
         EXPECT_EQ(reported.code, mcp::constants::jsonrpc::g_PARSE_ERROR) << reported.message;
     }
+}
+
+// JSON-RPC batches are not supported (docs/guides/older-protocols.rst): a batch from the server is
+// reported and dropped whole. The response inside it does not complete the request, which the error
+// sent after the batch does, and the request inside it gets no answer.
+TEST_F(ClientCoreTest, BatchFromTheServerIsReportedAndDroppedWhole) {
+    auto transport = std::make_shared<ScriptedTransport>(io_ctx_.get_executor());
+    auto* raw_transport = transport.get();
+    std::vector<std::string> answered_ids;
+    raw_transport->set_on_write([raw_transport, &answered_ids](std::string_view msg) {
+        const auto json_msg = nlohmann::json::parse(msg);
+        if (!json_msg.contains("id")) {
+            return;
+        }
+        const auto id = json_msg.at("id").get<std::string>();
+        const auto method = json_msg.value("method", "");
+        if (method.empty()) {
+            answered_ids.push_back(id);
+        } else if (method == "initialize") {
+            raw_transport->enqueue_message(make_result_response(id, make_initialize_result()).dump());
+        } else if (method == "ping") {
+            raw_transport->enqueue_message(
+                nlohmann::json::array(
+                    {{{"jsonrpc", "2.0"}, {"id", id}, {"result", nlohmann::json::object()}},
+                     {{"jsonrpc", "2.0"}, {"id", "server-ping"}, {"method", "ping"}}})
+                    .dump());
+            raw_transport->enqueue_message(
+                nlohmann::json{{"jsonrpc", "2.0"},
+                               {"id", id},
+                               {"error", {{"code", -32000}, {"message", "sent after the batch"}}}}
+                    .dump());
+        }
+    });
+
+    std::vector<mcp::Error> reported;
+    mcp::ClientOptions options;
+    options.request_timeout = g_hang_guard;
+    options.on_protocol_error = [&reported](const mcp::Error& error) { reported.push_back(error); };
+    options.protocol = mcp::ClientProtocol::legacy();  // the scripted peer answers initialize
+    mcp::Client client(transport, io_ctx_.get_executor(), options);
+
+    int ping_code = 0;
+    mcp_test::spawn_detached(io_ctx_, [&]() -> mcp::Task<void> {
+        static_cast<void>(co_await client.connect("test-client", "0.1"));
+        try {
+            co_await client.ping();
+        } catch (const mcp::McpError& error) {
+            ping_code = error.code();
+        }
+        raw_transport->close();
+    });
+
+    io_ctx_.run();
+
+    EXPECT_EQ(ping_code, -32000) << "the response inside the batch completed the request";
+    EXPECT_TRUE(answered_ids.empty()) << "the client answered a request inside the batch";
+    ASSERT_EQ(reported.size(), 1U) << "the drop was silent";
+    EXPECT_EQ(reported.front().code, mcp::constants::jsonrpc::g_PARSE_ERROR);
 }
 
 }  // namespace client_core_test

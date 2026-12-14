@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -51,6 +52,8 @@ struct Certs {
     Issued other_ca = issue(CertSpec{.common_name = "Other CA", .authority = true});
     Issued server = issue(
         CertSpec{.common_name = "test server", .alt_names = {"DNS:localhost", "IP:127.0.0.1"}}, &ca);
+    Issued renewed = issue(
+        CertSpec{.common_name = "renewed server", .alt_names = {"DNS:localhost", "IP:127.0.0.1"}}, &ca);
     Issued client = issue(CertSpec{.common_name = "client", .client = true}, &ca);
     Issued foreign_client = issue(CertSpec{.common_name = "foreign client", .client = true}, &other_ca);
 };
@@ -64,6 +67,13 @@ mcp::TlsServerOptions server_options() {
     mcp::TlsServerOptions options;
     options.certificate_chain_pem = certs().server.cert_pem;
     options.private_key_pem = certs().server.key_pem;
+    return options;
+}
+
+mcp::TlsServerOptions renewed_options() {
+    mcp::TlsServerOptions options;
+    options.certificate_chain_pem = certs().renewed.cert_pem;
+    options.private_key_pem = certs().renewed.key_pem;
     return options;
 }
 
@@ -182,10 +192,47 @@ std::string request_bytes(http::request<http::string_body> request) {
     return bytes.str();
 }
 
-}  // namespace
+/// Opens the HTTP+SSE stream of a new session with @p client and reads until its endpoint event.
+void open_sse_stream(RawTlsClient& client) {
+    ASSERT_FALSE(client.handshake());
+    http::request<http::string_body> request{http::verb::get, "/sse", 11};
+    request.set(http::field::accept, "text/event-stream");
+    asio::write(client.stream(), asio::buffer(request_bytes(std::move(request))));
+    std::string received;
+    while (received.find("event: endpoint") == std::string::npos) {
+        std::array<char, 512> chunk{};
+        const auto bytes = client.stream().read_some(asio::buffer(chunk));
+        received.append(chunk.data(), bytes);
+    }
+}
 
-// ------------------------------------------------------------------------------------------------
-// Serving
+/// Whether @p client's handshake showed the certificate of @p issued.
+bool shows(RawTlsClient& client, const Issued& issued) {
+    const mcp_test::tls::CertPtr shown(SSL_get1_peer_certificate(client.stream().native_handle()),
+                                       &X509_free);
+    return shown != nullptr && X509_cmp(shown.get(), issued.cert.get()) == 0;
+}
+
+/// Checks that a connection to @p port accepted after @p renew shows the renewed certificate,
+/// while one accepted before keeps the first and still gets answers.
+void expect_renewal_for_new_connections(unsigned short port, const std::function<void()>& renew) {
+    RawTlsClient before(port);
+    ASSERT_FALSE(before.handshake());
+    renew();
+    RawTlsClient after(port);
+    ASSERT_FALSE(after.handshake());
+    EXPECT_TRUE(shows(before, certs().server));
+    EXPECT_TRUE(shows(after, certs().renewed));
+
+    asio::write(
+        before.stream(),
+        asio::buffer(request_bytes(http::request<http::string_body>{http::verb::get, "/mcp", 11})));
+    std::array<char, 512> chunk{};
+    const auto bytes = before.stream().read_some(asio::buffer(chunk));
+    EXPECT_EQ(std::string(chunk.data(), bytes).rfind("HTTP/1.1 ", 0), 0U);
+}
+
+}  // namespace
 
 TEST(TlsServerTest, TheSessionManagerServesBothProtocolsOverTls) {
     const ManagerHost host(
@@ -258,10 +305,26 @@ TEST(TlsServerTest, TheSettingsAreFixedOnceTheServerListens) {
     const ManagerHost host(nullptr);
     EXPECT_THROW(host.manager().set_tls(server_options()), std::logic_error);
     EXPECT_THROW(host.manager().set_allowed_hosts({"example.com"}), std::logic_error);
+
+    const ManagerHost tls_host(
+        [](mcp::StreamableHttpSessionManager& manager) { manager.set_tls(server_options()); });
+    EXPECT_THROW(tls_host.manager().set_tls(nullptr), std::logic_error);
 }
 
-// ------------------------------------------------------------------------------------------------
-// Clients that are refused
+TEST(TlsServerTest, TheSessionManagerServesARenewedCertificateToNewConnections) {
+    const ManagerHost host(
+        [](mcp::StreamableHttpSessionManager& manager) { manager.set_tls(server_options()); });
+    expect_renewal_for_new_connections(host.port(),
+                                       [&host] { host.manager().set_tls(renewed_options()); });
+}
+
+TEST(TlsServerTest, TheHttpServerTransportServesARenewedCertificateToNewConnections) {
+    const TransportHost host(
+        [](mcp::HttpServerTransport& transport) { transport.set_tls(server_options()); });
+    expect_renewal_for_new_connections(host.port(), [&host] {
+        host.transport().set_tls(mcp::TlsServerContext::create(renewed_options()));
+    });
+}
 
 TEST(TlsServerTest, RequiresAClientCertificateFromTheNamedAuthorities) {
     auto options = server_options();
@@ -358,9 +421,6 @@ TEST(TlsServerTest, LimitsTheHandshakesInProgress) {
     EXPECT_TRUE(handshake_eventually(host.port()));
 }
 
-// ------------------------------------------------------------------------------------------------
-// Ending connections
-
 TEST(TlsServerTest, SendsCloseNotifyWhenItEndsAConnection) {
     const TransportHost host(
         [](mcp::HttpServerTransport& transport) { transport.set_tls(server_options()); });
@@ -408,6 +468,39 @@ TEST(TlsServerTest, AStreamedRequestEndsWhenItsClientResets) {
     socket.close();
     eventually([&] { return host.manager().stream_stats().disconnect_cancels != 0; });
     EXPECT_EQ(host.manager().stream_stats().disconnect_cancels, 1U);
+}
+
+// An HTTP+SSE stream watches its client through TLS: a client that closes its connection ends its
+// session, and a stream the drain ends closes its connection.
+TEST(TlsServerTest, AnHttpSseStreamWatchesItsClientOverTls) {
+    const ManagerHost host([](mcp::StreamableHttpSessionManager& manager) {
+        manager.set_tls(server_options());
+        manager.set_legacy_sse({});
+        // Only the watch, not a keepalive that fails, can end a session the test closes.
+        mcp::StreamOptions options;
+        options.keepalive_interval = std::chrono::hours(1);
+        manager.set_stream_options(options);
+    });
+    {
+        RawTlsClient client(host.port());
+        open_sse_stream(client);
+        EXPECT_EQ(host.manager().session_count(), 1U);
+        client.stream().next_layer().close();
+    }
+    EXPECT_TRUE(eventually([&] { return host.manager().session_count() == 0; }));
+
+    RawTlsClient client(host.port());
+    open_sse_stream(client);
+    auto drained = mcp_test::spawn_future(host.manager().get_executor().get(),
+                                          host.manager().drain(std::chrono::minutes(10)));
+    ASSERT_EQ(drained.wait_for(g_hang_guard), std::future_status::ready);
+    drained.get();
+    boost::system::error_code error;
+    while (!error) {
+        std::array<char, 512> chunk{};
+        (void)client.stream().read_some(asio::buffer(chunk), error);
+    }
+    EXPECT_EQ(host.manager().session_count(), 0U);
 }
 
 }  // namespace transport_tls_server_test

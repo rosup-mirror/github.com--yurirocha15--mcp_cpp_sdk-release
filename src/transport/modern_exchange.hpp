@@ -55,6 +55,27 @@ inline void check_stream_options(const StreamOptions& options) {
     }
 }
 
+inline void check_legacy_stream_options(const LegacyStreamOptions& options) {
+    if (options.sse_retry && options.sse_retry->count() <= 0) {
+        throw std::invalid_argument("The SSE retry time must be positive");
+    }
+}
+
+/// Appends one SSE event carrying @p data, a JSON-RPC message or nothing, to @p out, with a `retry`
+/// field when @p retry is set.
+inline void append_sse_event(std::string& out, const std::string& id, const std::string& data,
+                             std::optional<std::chrono::milliseconds> retry = std::nullopt) {
+    out += "id: ";
+    out += id;
+    if (retry) {
+        out += "\nretry: ";
+        out += std::to_string(retry->count());
+    }
+    out += "\ndata: ";
+    out += data;
+    out += "\n\n";
+}
+
 /// The answer to a 2026-07-28 request while it is produced: the notifications its handler sends
 /// and, once the server has answered, the response. Filled from the dispatch executor and read on
 /// the connection's strand, which owns `signal`.
@@ -93,6 +114,11 @@ struct ModernExchange : std::enable_shared_from_this<ModernExchange> {
     /// `cancelled` once registered, since a cancellation before it did not call the function.
     void set_on_cancel(std::function<void()> hook);
 
+    /// Calls the function of set_on_cancel() without cancelling the request, which ends a
+    /// subscriptions/listen stream as Server::close_subscriptions() ends it. Before the function is
+    /// registered, set_on_cancel() calls it instead.
+    void end_stream();
+
     void finish(std::string response_wire);
 
     boost::asio::any_io_executor strand;
@@ -102,6 +128,8 @@ struct ModernExchange : std::enable_shared_from_this<ModernExchange> {
     const std::size_t max_queued_bytes;
     /// Whether the answer may become an SSE stream: the client accepts one over HTTP/1.1.
     const bool streams;
+    /// Whether the request is a subscriptions/listen stream, which stays open until it is ended.
+    bool long_lived{false};
     std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
 
     std::mutex mutex;
@@ -113,6 +141,7 @@ struct ModernExchange : std::enable_shared_from_this<ModernExchange> {
     std::optional<BudgetLease> budget_lease;  // guarded by mutex
     std::optional<std::string> response;      // guarded by mutex
     std::function<void()> on_cancel;          // guarded by mutex
+    bool end_requested{false};                // guarded by mutex
 };
 
 /// Serves a request of 2026-07-28 and returns its serialized response.
@@ -146,6 +175,14 @@ struct ModernServing {
     std::atomic<std::uint64_t>& header_mismatch_rejections;
     /// Bounds how long the peer may take to read what is written to it.
     const HttpConnectionLimits& limits;
+    /// Set while the endpoint drains, when it does; an answer written then ends the connection.
+    const std::atomic<bool>* draining{nullptr};
+
+    /// Whether an answer whose head is written now may leave the connection open for @p request.
+    [[nodiscard]] bool keeps_alive(const IncomingRequest& request) const {
+        return request.keep_alive() &&
+               (draining == nullptr || !draining->load(std::memory_order_acquire));
+    }
 };
 
 /// What starting an exchange needs besides the request.

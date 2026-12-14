@@ -38,7 +38,7 @@ handler, which ``on_roots_list()`` registers:
 Client-side Setup
 -----------------
 
-A client provides its list of roots using the ``set_roots()`` method. This method stores the roots internally, registers a handler for ``roots/list``, and—when called before ``connect()``—automatically advertises the matching client capability.
+A client provides its list of roots using the ``set_roots()`` method. This method stores the roots internally, registers a handler for ``roots/list``, and advertises the matching client capability automatically when called before ``connect()``.
 
 .. literalinclude:: ../../examples/features/roots.cpp
    :language: cpp
@@ -69,7 +69,7 @@ Servers can discover client roots at any time using the ``request_roots()`` meth
 Handling Roots Requests
 -----------------------
 
-While ``set_roots()`` provides a convenient way to manage a static or semi-static list of roots, you can also register a dynamic handler using ``on_roots_list()``. This is useful if the roots need to be calculated on-the-fly when requested.
+``set_roots()`` manages a static or semi-static list of roots. To calculate the roots when they are requested, register a dynamic handler with ``on_roots_list()``.
 
 .. code-block:: cpp
 
@@ -84,15 +84,28 @@ While ``set_roots()`` provides a convenient way to manage a static or semi-stati
 Roots Change Notifications
 --------------------------
 
-When the set of roots changes (e.g., the user opens a new folder in their IDE), the client should inform the server.
+When the set of roots changes (for instance, the user opens a new folder in an
+IDE), the client calls ``set_roots(new_roots, true)`` to update its roots and
+notify the server. ``set_roots()`` is an ordinary call in both modes. In a
+session of 2025-11-25 or earlier the notification is sent when the client
+declared the ``roots.listChanged`` capability in the capabilities it passed to
+``connect()``:
 
-1. **Client**: Call ``set_roots(new_roots, true)`` to update and notify.
-2. **Server**: If the server wants to react to these changes, it should monitor the ``roots/list`` state or re-request roots when needed.
+.. literalinclude:: ../../examples/features/roots.cpp
+   :language: cpp
+   :start-after: docs-begin: roots-changed
+   :end-before: docs-end: roots-changed
+   :dedent: 20
+
+The server learns of the change through ``Server::on_roots_list_changed()``,
+whose callback receives the principal of the session that sent the
+notification. The callback runs outside any request, so it cannot ask the client
+anything; the server's handlers ask for the new roots with ``request_roots()``.
 
 Example Walkthrough
 -------------------
 
-The complete implementation of roots discovery can be found in the feature examples. It demonstrates a server tool that, when called, asks the client for its roots and returns them as a text summary.
+``examples/features/roots.cpp`` contains a server tool that, when called, asks the client for its roots and returns them as a text summary.
 
 .. literalinclude:: ../../examples/features/roots.cpp
    :language: cpp

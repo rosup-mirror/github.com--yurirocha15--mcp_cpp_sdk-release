@@ -8,6 +8,7 @@
 #include "mcp/detail/async/spawn_awaitable.hpp"
 #include "mcp/detail/client/response_cache.hpp"
 #include "mcp/detail/constants.hpp"
+#include "mcp/detail/deprecation_reporter.hpp"
 #include "mcp/detail/json/peer_json.hpp"
 #include "mcp/detail/protocol/notification_budget.hpp"
 #include "mcp/detail/text/diagnostic_text.hpp"
@@ -422,12 +423,11 @@ struct SubscriptionState {
             // Ending the stream and queueing both run on this strand and signal after changing
             // the state, so a change is either seen above or wakes the wait that starts here.
             state->wake.expires_at(std::chrono::steady_clock::time_point::max());
-            try {
-                co_await state->wake.async_wait(boost::asio::use_awaitable);
-            } catch (const boost::system::system_error& error) {
-                if (error.code() != boost::asio::error::operation_aborted) {
-                    throw;
-                }
+            boost::system::error_code wait_error;
+            co_await state->wake.async_wait(
+                boost::asio::redirect_error(boost::asio::use_awaitable, wait_error));
+            if (wait_error && wait_error != boost::asio::error::operation_aborted) {
+                throw boost::system::system_error(wait_error);
             }
         }
     }
@@ -603,7 +603,7 @@ struct Client::Impl {
     /// @p answered_input, when given, is set when the answer came after the client answered the
     /// server's `input_required` questions.
     static Task<nlohmann::json> request(std::shared_ptr<Impl> state, std::string_view method,
-                                        const std::optional<nlohmann::json>& params,
+                                        std::optional<nlohmann::json> params,
                                         const RequestOptions& request_options,
                                         bool declare_tasks = false,
                                         std::shared_ptr<bool> answered_input = nullptr);
@@ -676,7 +676,7 @@ struct Client::Impl {
                                          const nlohmann::json& json_message);
 
     static Task<nlohmann::json> request_wire(std::shared_ptr<Impl> state, std::string_view method,
-                                             const std::optional<nlohmann::json>& params,
+                                             std::optional<nlohmann::json> params,
                                              const RequestOptions& request_options, bool probe);
 
     /// The methods 2026-07-28 removed. The server answers none of them, so the request is refused
@@ -739,8 +739,7 @@ struct Client::Impl {
     static void report_protocol_error(const std::shared_ptr<Impl>& state, int code,
                                       std::string message);
 
-    static void dispatch_response(const std::shared_ptr<Impl>& state,
-                                  const nlohmann::json& json_message);
+    static void dispatch_response(const std::shared_ptr<Impl>& state, nlohmann::json json_message);
 
     static void dispatch_notification(const std::shared_ptr<Impl>& state,
                                       const nlohmann::json& json_message);
@@ -773,11 +772,13 @@ struct Client::Impl {
     /// The requests whose answer may be an input_required result.
     static bool supports_input_required(std::string_view method);
 
-    /// Answers one input_required result: runs the registered handler of each entry in
-    /// `inputRequests` and returns the `inputResponses` for the retry, keyed as the server asked.
+    /// Answers one input_required result: runs @p answerer, or without one the registered handler,
+    /// for each entry in `inputRequests` and returns the `inputResponses` for the retry, keyed as
+    /// the server asked.
     static Task<nlohmann::json> answer_input_requests(std::shared_ptr<Impl> state,
                                                       std::shared_ptr<const nlohmann::json> requests,
-                                                      std::size_t limit);
+                                                      std::size_t limit,
+                                                      std::shared_ptr<const InputAnswerer> answerer);
 
     /// What answer_input_requests() left for the call that stopped waiting or goes on.
     struct InputAnswers {
@@ -794,7 +795,8 @@ struct Client::Impl {
     static Task<nlohmann::json> answers_by(std::shared_ptr<Impl> state,
                                            std::shared_ptr<const nlohmann::json> requests,
                                            std::size_t limit,
-                                           std::chrono::steady_clock::time_point deadline);
+                                           std::chrono::steady_clock::time_point deadline,
+                                           std::shared_ptr<const InputAnswerer> answerer);
 
     /// Sends a request that may be answered with an input_required result and resumes it: each
     /// round answers the server's questions with the registered handlers, then sends the original
@@ -986,6 +988,8 @@ struct Client::Impl {
     /// the strand only.
     std::vector<std::weak_ptr<boost::asio::steady_timer>> poll_pauses;
     ClientOptions options;
+    /// See ClientOptions::on_deprecation; reporting from const members is no change of state.
+    mutable detail::DeprecationReporter deprecations{options.on_deprecation};
     detail::ResponseCache response_cache{options.response_cache};
     /// See ClientOptions::notification_rate_limit.
     detail::TokenBucket progress_bucket{options.notification_rate_limit};
@@ -1007,11 +1011,60 @@ struct Client::Impl {
     std::map<std::string, std::shared_ptr<detail::SubscriptionState>, std::less<>> subscriptions;
 
     mutable std::mutex handlers_mutex;
-    std::map<std::string, NotificationCallback, std::less<>> notification_handlers;
+    std::map<std::string, NotificationHandler, std::less<>> notification_handlers;
     /// The progress routes of the requests in flight, by the correlation key of their token.
     std::map<std::string, std::shared_ptr<ProgressRouteState>, std::less<>> progress_routes;
     std::atomic<int64_t> next_progress_token{1};
     std::map<std::string, RequestHandler, std::less<>> request_handlers;
+    /// The URL-mode elicitation ids the server sent and has not said are complete, oldest first;
+    /// guarded by handlers_mutex.
+    std::deque<std::string> url_elicitations;
+
+    void remember_url_elicitation(const nlohmann::json& params) {
+        if (!params.is_object()) {
+            return;
+        }
+        const auto mode = params.find("mode");
+        if (mode == params.end() || !mode->is_string() || *mode != "url") {
+            return;
+        }
+        const auto id = params.find("elicitationId");
+        if (id == params.end() || !id->is_string()) {
+            return;
+        }
+        std::scoped_lock lock(handlers_mutex);
+        if (std::ranges::find(url_elicitations, id->get_ref<const std::string&>()) !=
+            url_elicitations.end()) {
+            return;
+        }
+        if (url_elicitations.size() >= detail::constants::elicitation::g_MAX_CLIENT_IDS) {
+            url_elicitations.pop_front();
+        }
+        url_elicitations.push_back(id->get<std::string>());
+    }
+    void remember_required_url_elicitations(const Error& error) {
+        if (error.code != mcp::constants::jsonrpc::g_URL_ELICITATION_REQUIRED || !error.data ||
+            !error.data->is_object()) {
+            return;
+        }
+        const auto listed = error.data->find("elicitations");
+        if (listed == error.data->end() || !listed->is_array()) {
+            return;
+        }
+        for (const auto& elicitation : *listed) {
+            remember_url_elicitation(elicitation);
+        }
+    }
+    /// Returns whether the client was waiting for the completion of @p id.
+    bool take_url_elicitation(const std::string& id) {
+        std::scoped_lock lock(handlers_mutex);
+        const auto found = std::ranges::find(url_elicitations, id);
+        if (found == url_elicitations.end()) {
+            return false;
+        }
+        url_elicitations.erase(found);
+        return true;
+    }
     std::vector<Root> roots;
     ClientCapabilities client_capabilities;
     Implementation client_info;
@@ -1035,11 +1088,13 @@ struct Client::Impl {
     /// `_meta` entries (progressToken, traceparent, ...) stay as they are; the four protocol keys
     /// are the client's to set.
     /// @p declare_tasks adds the tasks extension to the declared capabilities, which the client does
-    /// for every request when ClientOptions::tasks is set.
+    /// for every request when ClientOptions::tasks is set. A request with an @p answerer declares
+    /// its capabilities instead of the client's.
     std::optional<nlohmann::json> with_request_meta(const std::string& version,
-                                                    const std::optional<nlohmann::json>& params,
+                                                    std::optional<nlohmann::json> params,
                                                     const std::optional<LoggingLevel>& level,
-                                                    bool declare_tasks = false) const;
+                                                    bool declare_tasks = false,
+                                                    const InputAnswerer* answerer = nullptr) const;
 
     /// What the client knows of a listed tool's schemas. The serialized schemas let a later
     /// listing reuse the compiled output schema when nothing changed.

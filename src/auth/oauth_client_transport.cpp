@@ -8,6 +8,7 @@
 #include <mcp/core/constants.hpp>
 #include <mcp/detail/json_dump.hpp>
 #include <mcp/transport/http_client.hpp>
+#include <mcp/transport/sse_legacy.hpp>
 
 #include <boost/beast/http.hpp>
 
@@ -91,7 +92,7 @@ struct OAuthClientTransport::Impl {
                 return;
             }
             try {
-                ITransport::InteractionObserver observer;
+                ITransport::InteractionHandler observer;
                 {
                     std::scoped_lock lock(owner_->observer_mutex);
                     observer = owner_->interaction_observer;
@@ -303,7 +304,7 @@ struct OAuthClientTransport::Impl {
     /// close() cancels only the authenticator work already in flight, so a write that is still in
     /// its retry loop checks for it before asking the authenticator for anything new. Otherwise a
     /// refresh that close() cut short would hand over to an interactive authorization for a
-    /// transport nobody can use any more.
+    /// closed transport.
     static bool is_closed(Impl& owner) {
         std::scoped_lock lock(owner.pending_mutex);
         return owner.closed;
@@ -360,8 +361,10 @@ struct OAuthClientTransport::Impl {
                 const auto stepped_up =
                     error.status() == static_cast<unsigned int>(http::status::forbidden) &&
                     is_insufficient_scope(error.authenticate_challenge());
+                // Nothing reopens an ended event stream, so a new token cannot help.
                 operation->authentication_challenge =
-                    operation->owner->uses_http_authorization_header && (unauthorized || stepped_up);
+                    operation->owner->uses_http_authorization_header && (unauthorized || stepped_up) &&
+                    !operation->owner->inner_has_ended();
                 if (operation->authentication_challenge) {
                     operation->authenticate_challenge = error.authenticate_challenge();
                     operation->refresh_allowed = unauthorized;
@@ -490,6 +493,8 @@ struct OAuthClientTransport::Impl {
         co_return operation->raw;
     }
 
+    [[nodiscard]] bool inner_has_ended() const { return legacy_sse_inner && legacy_sse_inner->ended(); }
+
     std::shared_ptr<ITransport> inner;
     std::shared_ptr<Authenticator> authenticator;
     OAuthClientTransportOptions options;
@@ -500,8 +505,10 @@ struct OAuthClientTransport::Impl {
     std::uint64_t next_generation{0};
     bool closed{false};
     bool uses_http_authorization_header{false};
+    /// The inner transport when it is a LegacySseClientTransport.
+    std::shared_ptr<const mcp::LegacySseClientTransport> legacy_sse_inner;
     std::mutex observer_mutex;
-    ITransport::InteractionObserver interaction_observer;
+    ITransport::InteractionHandler interaction_observer;
 };
 
 OAuthClientTransport::OAuthClientTransport(std::shared_ptr<ITransport> inner,
@@ -524,6 +531,15 @@ OAuthClientTransport::OAuthClientTransport(std::shared_ptr<ITransport> inner,
             return active_authenticator ? active_authenticator->get_access_token() : std::string{};
         });
         impl_->uses_http_authorization_header = true;
+    } else if (const auto legacy_transport =
+                   std::dynamic_pointer_cast<mcp::LegacySseClientTransport>(impl_->inner)) {
+        std::weak_ptr<Authenticator> weak_authenticator = impl_->authenticator;
+        legacy_transport->set_bearer_token_provider([weak_authenticator] {
+            const auto active_authenticator = weak_authenticator.lock();
+            return active_authenticator ? active_authenticator->get_access_token() : std::string{};
+        });
+        impl_->uses_http_authorization_header = true;
+        impl_->legacy_sse_inner = legacy_transport;
     }
 }
 
@@ -533,9 +549,13 @@ bool OAuthClientTransport::overlapping_writes() const noexcept {
     return impl_->inner->overlapping_writes();
 }
 
-void OAuthClientTransport::set_interaction_observer(InteractionObserver observer) {
+std::optional<DeprecatedFeature> OAuthClientTransport::deprecated_feature() const noexcept {
+    return impl_->inner->deprecated_feature();
+}
+
+void OAuthClientTransport::set_interaction_handler(InteractionHandler handler) {
     std::scoped_lock lock(impl_->observer_mutex);
-    impl_->interaction_observer = std::move(observer);
+    impl_->interaction_observer = std::move(handler);
 }
 
 Task<void> OAuthClientTransport::write_message(std::string_view message) {

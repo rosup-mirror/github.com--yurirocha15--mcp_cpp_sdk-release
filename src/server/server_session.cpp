@@ -1,9 +1,26 @@
 #include "server_impl.hpp"
 
+#include "mcp/detail/server/pushed_session.hpp"
+
 namespace methods = mcp::constants::methods;
 namespace transport_writer = mcp::detail::constants::transport_writer;
 
 namespace mcp {
+
+namespace {
+
+/// Writes a message that belongs to no request. A transport that lets writes overlap takes it
+/// beside the queue, so a write of an earlier answer that waits for its peer does not hold it back.
+Task<void> write_unrelated(const std::shared_ptr<ITransport>& transport,
+                           const detail::SerializedTransportWriter& writer,
+                           std::shared_ptr<const std::string> wire) {
+    if (transport && transport->overlapping_writes()) {
+        return writer.write_overlapping(std::move(wire));
+    }
+    return writer.write_message(std::move(wire));
+}
+
+}  // namespace
 
 // The inverse of the notify_* forwarders below, and safe for the opposite reason: this one returns
 // the task instead of awaiting it, which is only sound because Impl::send_request is not a
@@ -29,8 +46,7 @@ Task<nlohmann::json> Server::Impl::send_request(std::shared_ptr<std::atomic<bool
         throw std::runtime_error("reverse RPC is unavailable: the Server has been destroyed");
     }
     auto session = session_snapshot();
-    if (!session || !session->transport || !session->strand ||
-        session->stopping.load(std::memory_order_acquire)) {
+    if (!session || session->stopping.load(std::memory_order_acquire)) {
         // A handler's Context calls with caller_cancelled; Server::send_request() without.
         if (caller_cancelled) {
             throw std::runtime_error("reverse RPC is unavailable: the client's session has ended");
@@ -57,16 +73,16 @@ Task<void> Server::Impl::write_to_session(const Session& session,
                                           std::shared_ptr<const std::string> wire,
                                           const std::shared_ptr<const std::string>& related_request) {
     if (related_request) {
-        return session.writer->write_related(std::move(wire), related_request);
+        return session.writer.write_related(std::move(wire), related_request);
     }
-    return session.writer->write_message(std::move(wire));
+    return session.writer.write_message(std::move(wire));
 }
 
 Task<nlohmann::json> Server::Impl::await_reverse_response(
     std::shared_ptr<Session> session, std::shared_ptr<const std::string> wire, int64_t id,
     std::chrono::milliseconds timeout, std::shared_ptr<std::atomic<bool>> cancelled,
     std::shared_ptr<const std::string> related_request) {
-    auto strand = *session->strand;
+    auto strand = session->strand;
     // A caller's awaitable keeps its original executor across an awaited post. Launch the
     // complete correlation lifecycle on the session strand so map and timer state stay confined.
     return mcp::detail::spawn_awaitable(
@@ -88,7 +104,7 @@ Task<nlohmann::json> Server::Impl::await_reverse_response_on_strand(
                                  ": The request was cancelled");
     }
 
-    auto timer = std::make_shared<boost::asio::steady_timer>(*session->strand);
+    auto timer = std::make_shared<boost::asio::steady_timer>(session->strand);
     timer->expires_after(timeout);
     {
         const auto id_key = RequestId{std::to_string(id)}.correlation_key();
@@ -121,8 +137,13 @@ Task<nlohmann::json> Server::Impl::await_reverse_response_on_strand(
         completed = pending_it != session->pending_requests.end() && pending_it->second.completed;
     }
     if (!completed) {
-        try {
-            co_await timer->async_wait(boost::asio::use_awaitable);
+        boost::system::error_code wait_error;
+        co_await timer->async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, wait_error));
+        if (wait_error && wait_error != boost::asio::error::operation_aborted) {
+            session->pending_requests.erase(RequestId{std::to_string(id)}.correlation_key());
+            throw boost::system::system_error(wait_error);
+        }
+        if (!wait_error) {
             // Ran to its end: the client did not answer in time.
             const auto id_key = RequestId{std::to_string(id)}.correlation_key();
             const auto pending_it = session->pending_requests.find(id_key);
@@ -134,11 +155,6 @@ Task<nlohmann::json> Server::Impl::await_reverse_response_on_strand(
                 };
                 pending_it->second.completed = true;
                 pending_it->second.given_up = true;
-            }
-        } catch (const boost::system::system_error& err) {
-            if (err.code() != boost::asio::error::operation_aborted) {
-                session->pending_requests.erase(RequestId{std::to_string(id)}.correlation_key());
-                throw;
             }
         }
     }
@@ -177,11 +193,10 @@ Task<nlohmann::json> Server::Impl::await_reverse_response_on_strand(
     }
 
     if (error) {
-        // Same defect as the peer-controlled text in the client's McpError, opposite direction:
-        // this is the error a CLIENT returned for a server-initiated request (sampling,
-        // elicitation, roots/list), stored verbatim by dispatch_response(). `message` is the
-        // client's text and this diagnostic is what the server operator logs, with no
-        // authorization step in the way, so it is flattened and bounded before it goes in.
+        // The error a CLIENT returned for a server-initiated request (sampling, elicitation,
+        // roots/list), stored verbatim by dispatch_response(). `message` is the client's text
+        // and the operator logs this diagnostic with no authorization step in between, so it is
+        // flattened and bounded first.
         throw std::runtime_error("JSON-RPC error " + std::to_string(error->code) + ": " +
                                  detail::sanitize_for_diagnostics(error->message));
     }
@@ -201,19 +216,49 @@ Task<void> Server::run(std::shared_ptr<ITransport> transport, const Executor& ex
     return Impl::run(impl_, std::move(transport), executor.get());
 }
 
+class Server::Impl::SessionRegistration {
+   public:
+    SessionRegistration(Impl& impl, std::shared_ptr<Session> session)
+        : impl_(impl), session_(std::move(session)) {}
+    SessionRegistration(const SessionRegistration&) = delete;
+    SessionRegistration& operator=(const SessionRegistration&) = delete;
+    SessionRegistration(SessionRegistration&&) = delete;
+    SessionRegistration& operator=(SessionRegistration&&) = delete;
+    // The end of a session unregisters it. When the event loop is destroyed while the session is
+    // served, as run_stdio() and run_http() destroy theirs once the shutdown deadline passes, the
+    // session is unregistered here instead, so that ~Server does not reach the destroyed loop.
+    ~SessionRegistration() {
+        {
+            std::scoped_lock lock(impl_.session_mutex);
+            if (impl_.session != session_) {
+                return;
+            }
+        }
+        // Before the Server is free for another run, whose session the report would end.
+        impl_.report_session_end();
+        std::scoped_lock lock(impl_.session_mutex);
+        if (impl_.session == session_) {
+            impl_.session.reset();
+        }
+    }
+
+   private:
+    Impl& impl_;
+    std::shared_ptr<Session> session_;
+};
+
 Task<void> Server::Impl::run(std::shared_ptr<Impl> impl, std::shared_ptr<ITransport> transport,
                              boost::asio::any_io_executor executor) {
     if (!transport) {
         throw std::invalid_argument("Server transport must not be null");
     }
-    impl->serving.store(true, std::memory_order_release);
 
     // stop() closes the transport on the run's executor, which ends the read loop below.
     const auto registration = impl->run_control->add(
         [transport, executor] { boost::asio::post(executor, [transport] { transport->close(); }); });
 
-    auto session = std::make_shared<Session>();
-    session->transport = std::move(transport);
+    auto session = open_session(impl, std::move(transport), executor);
+    const SessionRegistration registered(*impl, session);
     // Binds an HttpServerTransport to this server while it runs, and leaves it unbound however the
     // run ends, so a transport that outlives the run does not dispatch into a server that is not
     // running.
@@ -226,8 +271,6 @@ Task<void> Server::Impl::run(std::shared_ptr<Impl> impl, std::shared_ptr<ITransp
             }
         }
     } unbinder{.transport = session->transport};
-    session->memory_transport = dynamic_cast<MemoryTransport*>(session->transport.get());
-    session->session_pipe = dynamic_cast<detail::SessionPipe*>(session->transport.get());
     // HttpServerTransport is the one transport that can end a session (on HTTP DELETE) and start a
     // new one while run() keeps reading from it, so its count of ended sessions tells a new client
     // apart from the one that initialized. Other transports never end a session this way. A
@@ -247,55 +290,41 @@ Task<void> Server::Impl::run(std::shared_ptr<Impl> impl, std::shared_ptr<ITransp
                                 .dispatch_executor = executor,
                             });
     }
-    session->strand =
-        std::make_unique<boost::asio::any_io_executor>(detail::make_strand_executor(executor));
-    session->writer =
-        std::make_shared<detail::SerializedTransportWriter>(session->transport, *session->strand);
-    session->drain_timer = std::make_shared<boost::asio::steady_timer>(*session->strand);
-    session->drain_timer->expires_at(std::chrono::steady_clock::time_point::max());
-    auto strand = *session->strand;
+    auto strand = session->strand;
     // The read loop and teardown both own session state, so run both on the session strand.
     co_await mcp::detail::spawn_awaitable(strand, impl->run_session(std::move(session)));
 }
 
-Task<void> Server::Impl::run_session(std::shared_ptr<Session> new_session) {
-    auto session = std::move(new_session);
+std::shared_ptr<Server::Session> Server::Impl::open_session(
+    const std::shared_ptr<Impl>& impl, std::shared_ptr<ITransport> transport,
+    const boost::asio::any_io_executor& executor) {
+    impl->serving.store(true, std::memory_order_release);
+    auto session =
+        std::make_shared<Session>(std::move(transport), detail::make_strand_executor(executor));
+    session->memory_transport = dynamic_cast<MemoryTransport*>(session->transport.get());
     {
-        std::scoped_lock lock(session_mutex);
-        if (this->session) {
+        std::scoped_lock lock(impl->session_mutex);
+        if (impl->session) {
             throw std::runtime_error("Server already has an active session");
         }
-        this->session = session;
+        impl->session = session;
     }
-    // The end below unregisters the session. When the event loop is destroyed while this coroutine
-    // waits, as run_stdio() and run_http() destroy theirs once the shutdown deadline passes, the
-    // session is unregistered here instead, so that ~Server does not reach the destroyed loop.
-    class Unregister {
-       public:
-        Unregister(Impl& impl, const std::shared_ptr<Session>& session)
-            : impl_(impl), session_(session) {}
-        Unregister(const Unregister&) = delete;
-        Unregister& operator=(const Unregister&) = delete;
-        Unregister(Unregister&&) = delete;
-        Unregister& operator=(Unregister&&) = delete;
-        ~Unregister() {
-            std::scoped_lock lock(impl_.session_mutex);
-            if (impl_.session == session_) {
-                impl_.session.reset();
-            }
-        }
 
-       private:
-        Impl& impl_;
-        const std::shared_ptr<Session>& session_;
-    };
-    const Unregister unregister(*this, session);
-
-    lifecycle.store(Impl::LifecycleState::eUninitialized, std::memory_order_relaxed);
-    shutdown_requested.store(false, std::memory_order_relaxed);
+    impl->lifecycle.store(Impl::LifecycleState::eUninitialized, std::memory_order_relaxed);
+    impl->shutdown_requested.store(false, std::memory_order_relaxed);
     // The next client on a reused Server starts from the default, not from what the last one chose.
-    log_level.store(g_default_log_level, std::memory_order_relaxed);
+    impl->log_level.store(g_default_log_level, std::memory_order_relaxed);
+    {
+        std::scoped_lock lock(impl->client_capabilities_mutex);
+        impl->negotiated_version.clear();
+        impl->client_capabilities = nlohmann::json::object();
+        impl->declared_client_capabilities.reset();
+        impl->session_key = 0;
+    }
+    return session;
+}
 
+Task<void> Server::Impl::run_session(std::shared_ptr<Session> session) {
     co_await read_session(session);
     co_await end_session(session);
 }
@@ -310,12 +339,6 @@ Task<void> Server::Impl::read_session(std::shared_ptr<Session> session) {
                 if (session->memory_transport != nullptr) {
                     auto message = co_await detail::MemoryTransportAccess::read_json_until_closed(
                         *session->memory_transport);
-                    if (!message) {
-                        break;
-                    }
-                    json_msg = std::move(*message);
-                } else if (session->session_pipe != nullptr) {
-                    auto message = co_await session->session_pipe->next_message();
                     if (!message) {
                         break;
                     }
@@ -342,37 +365,76 @@ Task<void> Server::Impl::read_session(std::shared_ptr<Session> session) {
             // Past the limit nothing is left running in the background, so reading stops when the
             // peer stops taking answers. Answers to the server's own requests still get through.
             if (session_is_full(*session, message_bytes)) {
-                co_await handle_past_limit(*session, std::move(json_msg));
+                co_await handle_past_limit(*session, std::move(json_msg), std::move(principal));
                 continue;
             }
-            session->active_dispatches.fetch_add(1, std::memory_order_relaxed);
-            session->active_dispatch_bytes.fetch_add(message_bytes, std::memory_order_relaxed);
-            boost::asio::co_spawn(
-                *session->strand,
-                [impl = shared_from_this(), session, message_bytes, json_msg = std::move(json_msg),
-                 principal = std::move(principal)]() mutable -> boost::asio::awaitable<void> {
-                    try {
-                        co_await impl->dispatch_on_strand(std::move(json_msg), std::move(principal));
-                    } catch (...) {
-                        // A failed request must not terminate the detached dispatcher.
-                    }
-
-                    session->active_dispatch_bytes.fetch_sub(message_bytes, std::memory_order_relaxed);
-                    const auto remaining =
-                        session->active_dispatches.fetch_sub(1, std::memory_order_acq_rel) - 1;
-                    if (remaining == 0 && session->stopping.load(std::memory_order_acquire)) {
-                        session->drain_timer->expires_at(std::chrono::steady_clock::now());
-                    }
-                    co_return;
-                },
-                boost::asio::detached);
+            start_dispatch(session, std::move(json_msg), std::move(principal), message_bytes);
         }
     } catch (const std::exception&) {
         // Closing a transport is the normal way to stop a session.
     }
 }
 
-Task<void> Server::Impl::handle_past_limit(Session& session, nlohmann::json json_msg) {
+void Server::Impl::accept_message(const std::shared_ptr<Session>& session, nlohmann::json json_msg,
+                                  std::shared_ptr<const std::string> principal) {
+    if (session->stopping.load(std::memory_order_acquire)) {
+        return;
+    }
+    const std::size_t message_bytes = detail::json_memory_cost(json_msg);
+    if (!session_is_full(*session, message_bytes)) {
+        start_dispatch(session, std::move(json_msg), std::move(principal), message_bytes);
+        return;
+    }
+    // Nothing waits for the next message here, so the refusal is not awaited either.
+    boost::asio::co_spawn(
+        session->strand,
+        [impl = shared_from_this(), session, json_msg = std::move(json_msg),
+         principal = std::move(principal)]() mutable -> boost::asio::awaitable<void> {
+            try {
+                co_await impl->handle_past_limit(*session, std::move(json_msg), std::move(principal));
+            } catch (const std::exception&) {
+                // The answer could not be written: the session is ending.
+            }
+        },
+        boost::asio::detached);
+}
+
+void Server::Impl::start_dispatch(const std::shared_ptr<Session>& session, nlohmann::json json_msg,
+                                  std::shared_ptr<const std::string> principal,
+                                  std::size_t message_bytes) {
+    session->active_dispatches.fetch_add(1, std::memory_order_relaxed);
+    session->active_dispatch_bytes.fetch_add(message_bytes, std::memory_order_relaxed);
+    boost::asio::co_spawn(
+        session->strand,
+        [impl = shared_from_this(), session, message_bytes, json_msg = std::move(json_msg),
+         principal = std::move(principal)]() mutable -> boost::asio::awaitable<void> {
+            try {
+                co_await impl->dispatch_on_strand(std::move(json_msg), std::move(principal));
+            } catch (...) {
+                // A failed request must not terminate the detached dispatcher.
+            }
+
+            session->active_dispatch_bytes.fetch_sub(message_bytes, std::memory_order_relaxed);
+            const auto remaining =
+                session->active_dispatches.fetch_sub(1, std::memory_order_acq_rel) - 1;
+            if (remaining == 0 && session->stopping.load(std::memory_order_acquire) &&
+                session->drain_timer) {
+                session->drain_timer->expires_at(std::chrono::steady_clock::now());
+            }
+            co_return;
+        },
+        boost::asio::detached);
+}
+
+Task<void> Server::Impl::end_pushed_session(std::shared_ptr<Impl> impl,
+                                            std::shared_ptr<Session> session,
+                                            std::unique_ptr<Server> /*server*/) {
+    const SessionRegistration registered(*impl, session);
+    co_await impl->end_session(session);
+}
+
+Task<void> Server::Impl::handle_past_limit(Session& session, nlohmann::json json_msg,
+                                           std::shared_ptr<const std::string> principal) {
     if (is_identified_request(json_msg)) {
         co_await answer_from_read_loop(
             session, std::make_shared<const std::string>(make_error_wire(
@@ -381,14 +443,14 @@ Task<void> Server::Impl::handle_past_limit(Session& session, nlohmann::json json
         co_return;
     }
     try {
-        co_await dispatch_on_strand(std::move(json_msg));
+        co_await dispatch_on_strand(std::move(json_msg), std::move(principal));
     } catch (...) {
         // A failed message must not end the session.
     }
 }
 
 Task<void> Server::Impl::end_session(std::shared_ptr<Session> session) {
-    // Teardown below can fail — a transport may throw from close, and the drain wait rethrows any
+    // Teardown below can fail: a transport may throw from close, and the drain wait rethrows any
     // error that is not cancellation. Whichever way it ends, the session must be unregistered, or
     // every later run() is refused for the lifetime of this Server.
     try {
@@ -410,7 +472,7 @@ Task<void> Server::Impl::end_session(std::shared_ptr<Session> session) {
                 cancelled->store(true, std::memory_order_relaxed);
             }
             co_await wait_for_dispatches(*session);
-            co_await session->writer->written();
+            co_await session->writer.written();
         }
         abandon_session_work(session);
         // A retry can only arrive over the transport that is closing, so the handlers waiting
@@ -420,25 +482,29 @@ Task<void> Server::Impl::end_session(std::shared_ptr<Session> session) {
 
         co_await wait_for_dispatches(*session);
     } catch (...) {
+        report_session_end();
         reset_session(session);
         throw;
     }
 
+    report_session_end();
     reset_session(session);
 }
 
 Task<void> Server::Impl::wait_for_dispatches(Session& session) {
     while (session.active_dispatches.load(std::memory_order_acquire) != 0) {
+        if (!session.drain_timer) {
+            session.drain_timer = std::make_shared<boost::asio::steady_timer>(session.strand);
+        }
         session.drain_timer->expires_at(std::chrono::steady_clock::time_point::max());
         if (session.active_dispatches.load(std::memory_order_acquire) == 0) {
             break;
         }
-        try {
-            co_await session.drain_timer->async_wait(boost::asio::use_awaitable);
-        } catch (const boost::system::system_error& error) {
-            if (error.code() != boost::asio::error::operation_aborted) {
-                throw;
-            }
+        boost::system::error_code wait_error;
+        co_await session.drain_timer->async_wait(
+            boost::asio::redirect_error(boost::asio::use_awaitable, wait_error));
+        if (wait_error && wait_error != boost::asio::error::operation_aborted) {
+            throw boost::system::system_error(wait_error);
         }
     }
 }
@@ -449,19 +515,19 @@ Task<void> Server::Impl::answer_from_read_loop(Session& session,
     // requests, which a peer at its own limit may be waiting to write before it reads again.
     // Answers are queued instead while what is queued stays within the byte limit; past it,
     // reading waits for the peer.
-    if (session.writer->queued_bytes() + answer->size() + transport_writer::g_QUEUED_MESSAGE_OVERHEAD <=
+    if (session.writer.queued_bytes() + answer->size() + transport_writer::g_QUEUED_MESSAGE_OVERHEAD <=
         max_in_flight_bytes.load(std::memory_order_relaxed)) {
-        session.writer->post_message(std::move(answer));
+        session.writer.post_message(std::move(answer));
         co_return;
     }
-    co_await session.writer->write_message(std::move(answer));
+    co_await session.writer.write_message(std::move(answer));
 }
 
 bool Server::Impl::session_is_full(const Session& session, std::size_t message_bytes) const {
     return session.active_dispatches.load(std::memory_order_relaxed) >=
                max_in_flight_requests.load(std::memory_order_relaxed) ||
            session.active_dispatch_bytes.load(std::memory_order_relaxed) +
-                   session.writer->queued_bytes() + message_bytes >
+                   session.writer.queued_bytes() + message_bytes >
                max_in_flight_bytes.load(std::memory_order_relaxed);
 }
 
@@ -477,8 +543,8 @@ Task<void> Server::dispatch(nlohmann::json json_msg) { return impl_->dispatch(st
 
 Task<void> Server::Impl::dispatch(nlohmann::json json_msg) {
     auto session = session_snapshot();
-    if (session && session->strand) {
-        auto strand = *session->strand;
+    if (session) {
+        auto strand = session->strand;
         co_await mcp::detail::spawn_awaitable(strand, dispatch_on_strand(std::move(json_msg)));
         co_return;
     }
@@ -489,7 +555,7 @@ Task<void> Server::Impl::dispatch(nlohmann::json json_msg) {
 Task<void> Server::Impl::dispatch_on_strand(nlohmann::json json_msg,
                                             std::shared_ptr<const std::string> principal) {
     if (is_valid_notification_envelope(json_msg)) {
-        dispatch_notification(json_msg);
+        dispatch_notification(json_msg, principal);
         co_return;
     }
 
@@ -572,11 +638,25 @@ Task<std::string> Server::Impl::dispatch_with_context(nlohmann::json json_msg,
                                        std::move(request_context.watch_cancel), std::move(principal));
 }
 
-void Server::Impl::dispatch_notification(const nlohmann::json& json_msg) {
+void Server::Impl::dispatch_notification(const nlohmann::json& json_msg,
+                                         const std::shared_ptr<const std::string>& principal) {
     if (!is_valid_notification_envelope(json_msg)) {
         return;
     }
     auto method = json_msg.at("method").get<std::string>();
+
+    if (method == methods::g_NOTIFICATIONS_ROOTS_LIST_CHANGED) {
+        // Only a session that has been initialized has roots that can change.
+        const auto& handler = registry->roots_list_changed_handler;
+        if (handler && lifecycle.load(std::memory_order_relaxed) == Impl::LifecycleState::eReady) {
+            try {
+                handler(principal ? std::string_view(*principal) : std::string_view());
+            } catch (...) {
+                // A notification has no answer to carry the failure.
+            }
+        }
+        return;
+    }
 
     if (method == methods::g_NOTIFICATIONS_INITIALIZED) {
         auto expected = Impl::LifecycleState::eAwaitingInitialized;
@@ -676,7 +756,76 @@ Task<void> Server::Impl::send_notification(const std::string& method,
         notification.params = params;
         wire = mcp::detail::dump_json(nlohmann::json(std::move(notification)));
     }
-    co_await session->writer->write_message(wire);
+    auto owned = std::make_shared<const std::string>(std::move(wire));
+    co_await write_unrelated(session->transport, session->writer, std::move(owned));
+}
+
+nlohmann::json Server::Impl::url_elicitation_error_data(const UrlElicitationRequired& required,
+                                                        const std::shared_ptr<Session>& session,
+                                                        std::uint64_t epoch) {
+    nlohmann::json elicitations = nlohmann::json::array();
+    std::vector<std::string> ids;
+    for (const auto& elicitation : required.elicitations()) {
+        ids.push_back(*elicitation.elicitationId);
+        elicitations.push_back(elicitation);
+    }
+    if (session && session_epoch(*session) == epoch) {
+        registry->elicitations.record_all(ids,
+                                          ElicitationTarget{
+                                              .server = weak_from_this(),
+                                              .session = session,
+                                              .epoch = epoch,
+                                          },
+                                          ElicitationRecords::Clock::now());
+    }
+    return nlohmann::json{{"elicitations", std::move(elicitations)}};
+}
+
+Task<bool> Server::Impl::complete_elicitation(std::shared_ptr<Registry> registry,
+                                              std::shared_ptr<const std::string> id) {
+    auto target = registry->elicitations.take(*id, ElicitationRecords::Clock::now());
+    if (!target) {
+        co_return false;
+    }
+    co_return co_await send_elicitation_complete(std::move(*target), std::move(id));
+}
+
+Task<bool> Server::Impl::complete_own_elicitation(std::shared_ptr<Registry> registry,
+                                                  ElicitationTarget target,
+                                                  std::shared_ptr<const std::string> id) {
+    if (!registry->elicitations.take_own(*id, target, ElicitationRecords::Clock::now())) {
+        co_return false;
+    }
+    co_return co_await send_elicitation_complete(std::move(target), std::move(id));
+}
+
+Task<bool> Server::Impl::send_elicitation_complete(ElicitationTarget target,
+                                                   std::shared_ptr<const std::string> id) {
+    auto impl = target.server.lock();
+    auto session = target.session.lock();
+    if (!impl || !session || session->stopping.load(std::memory_order_acquire) ||
+        impl->session_snapshot() != session || session_epoch(*session) != target.epoch ||
+        !impl->negotiated_at_least(mcp::constants::protocol::g_PROTOCOL_VERSION_2025_11_25) ||
+        !impl->client_declares_url_elicitation()) {
+        co_return false;
+    }
+    // [gcc11-sso: scope-before-await]
+    std::shared_ptr<const std::string> wire;
+    {
+        JSONRPCNotification notification;
+        notification.method = methods::g_NOTIFICATIONS_ELICITATION_COMPLETE;
+        notification.params =
+            nlohmann::json(ElicitationCompleteNotificationParams{.elicitationId = *id});
+        wire = std::make_shared<const std::string>(
+            mcp::detail::dump_json(nlohmann::json(std::move(notification))));
+    }
+    try {
+        co_await write_unrelated(session->transport, session->writer, wire);
+    } catch (const std::exception&) {
+        // A session whose transport cannot take the message ends through that transport.
+        co_return false;
+    }
+    co_return true;
 }
 
 Task<void> Server::Impl::send_broadcast(const std::string& method) const {
@@ -684,6 +833,46 @@ Task<void> Server::Impl::send_broadcast(const std::string& method) const {
         co_await send_notification(method, std::nullopt);
     } catch (const std::exception&) {
         // A session whose transport cannot take the message ends through that transport.
+    }
+}
+
+void Server::Impl::check_notification(std::string_view method,
+                                      const std::optional<nlohmann::json>& params) {
+    // Each has its own route: the streams that asked for it, a session or a request.
+    static constexpr std::array<std::string_view, 11> s_routed = {
+        methods::g_NOTIFICATIONS_TOOLS_LIST_CHANGED,
+        methods::g_NOTIFICATIONS_PROMPTS_LIST_CHANGED,
+        methods::g_NOTIFICATIONS_RESOURCES_LIST_CHANGED,
+        methods::g_NOTIFICATIONS_RESOURCES_UPDATED,
+        methods::g_NOTIFICATIONS_TASKS,
+        methods::g_NOTIFICATIONS_ELICITATION_COMPLETE,
+        methods::g_NOTIFICATIONS_PROGRESS,
+        methods::g_NOTIFICATIONS_MESSAGE,
+        methods::g_NOTIFICATIONS_CANCELLED,
+        methods::g_NOTIFICATIONS_INITIALIZED,
+        methods::g_NOTIFICATIONS_SUBSCRIPTIONS_ACKNOWLEDGED,
+    };
+    if (std::ranges::find(s_routed, method) != s_routed.end()) {
+        throw std::invalid_argument("Server::notify() does not send " + std::string(method) +
+                                    "; the server sends it through its own route");
+    }
+    if (params && !params->is_object()) {
+        throw std::invalid_argument("The params of a notification must be an object");
+    }
+}
+
+Task<void> Server::Impl::notify_legacy_sessions(
+    std::shared_ptr<Impl> impl, std::shared_ptr<const std::string> method,
+    std::shared_ptr<const std::optional<nlohmann::json>> params) {
+    for (const auto& member : impl->registry_members()) {
+        if (!member->began_with_initialize()) {
+            continue;
+        }
+        try {
+            co_await member->send_notification(*method, *params);
+        } catch (const std::exception&) {
+            // As in send_broadcast().
+        }
     }
 }
 
@@ -702,7 +891,7 @@ Task<void> Server::Impl::notify_resource_updated(const std::string& uri) const {
     }
 
     auto owned_uri = std::make_shared<const std::string>(uri);
-    auto strand = *session->strand;
+    auto strand = session->strand;
     co_await mcp::detail::spawn_awaitable(
         strand, notify_resource_updated_on_strand(std::move(session), std::move(owned_uri)));
 }
@@ -732,7 +921,43 @@ Task<void> Server::Impl::notify_resource_updated_on_strand(std::shared_ptr<Sessi
     notification.params = std::move(p);
 
     nlohmann::json json_msg = std::move(notification);
-    co_await session->writer->write_message(mcp::detail::dump_json(json_msg));
+    auto wire = std::make_shared<const std::string>(mcp::detail::dump_json(json_msg));
+    co_await write_unrelated(session->transport, session->writer, std::move(wire));
 }
+
+namespace detail {
+
+PushedSession::PushedSession(std::unique_ptr<Server> server, std::shared_ptr<ITransport> transport,
+                             const boost::asio::any_io_executor& strand)
+    : server_(std::move(server)),
+      impl_(server_->impl_),
+      session_(Server::Impl::open_session(server_->impl_, std::move(transport), strand)) {}
+
+void PushedSession::push(nlohmann::json message, std::shared_ptr<const std::string> principal) const {
+    auto impl = impl_.lock();
+    auto session = session_.lock();
+    if (!impl || !session) {
+        return;
+    }
+    auto strand = session->strand;
+    boost::asio::post(
+        strand, [impl = std::move(impl), session = std::move(session), message = std::move(message),
+                 principal = std::move(principal)]() mutable {
+            impl->accept_message(session, std::move(message), std::move(principal));
+        });
+}
+
+void PushedSession::end() {
+    // The Server keeps both alive: the implementation, and the session registered with it.
+    auto impl = server_->impl_;
+    auto session = session_.lock();
+    auto strand = session->strand;
+    boost::asio::co_spawn(
+        strand,
+        Server::Impl::end_pushed_session(std::move(impl), std::move(session), std::move(server_)),
+        boost::asio::detached);
+}
+
+}  // namespace detail
 
 }  // namespace mcp

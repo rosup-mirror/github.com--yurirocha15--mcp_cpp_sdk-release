@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -40,14 +41,25 @@ struct OAuthClientTransportOptions {
 /**
  * @brief Transport wrapper that supplies and refreshes OAuth bearer tokens.
  *
- * @details For HttpClientTransport, tokens are sent in the HTTP Authorization header. The legacy
- * request-metadata mechanism is retained only for non-HTTP transports. The wrapper also handles token
- * refresh on legacy JSON-RPC authorization failures. When the server returns -32000, the
- * transport calls `Authenticator::try_refresh_token()` and, if successful, re-sends the request whose
- * ID matches the error response and reads the new response. Only one retry attempt is
- * made per `read_message()` call. Callers should ensure messages are idempotent since they may be
- * re-sent after a token refresh. Outstanding request wires are tracked by JSON-RPC request ID in a
- * bounded, expiring cache so an authentication error cannot replay a different concurrent request.
+ * @details For HttpClientTransport and LegacySseClientTransport, tokens are sent in the HTTP
+ * Authorization header, on the event stream's GET and on every POST of the latter. The legacy
+ * request-metadata mechanism is retained only for other transports. The wrapper installs a bearer
+ * token provider on such a transport, so its constructor throws std::invalid_argument when the
+ * transport's custom headers hold Authorization, and the transport's set_custom_headers() refuses
+ * Authorization from then on.
+ *
+ * A 401 on a POST of LegacySseClientTransport renews the token and retries like one on
+ * HttpClientTransport. A refusal of the event stream's GET ends that transport for good, so it is
+ * thrown as the HttpStatusError that carries the challenge, without a renewal or a retry; the
+ * application renews the token and makes a new transport.
+ *
+ * The wrapper also handles token refresh on legacy JSON-RPC authorization failures. When the
+ * server returns -32000, the transport calls `Authenticator::try_refresh_token()` and, if
+ * successful, re-sends the request whose ID matches the error response and reads the new response.
+ * Only one retry attempt is made per `read_message()` call. Callers should ensure messages are
+ * idempotent since they may be re-sent after a token refresh. Outstanding request wires are tracked
+ * by JSON-RPC request ID in a bounded, expiring cache so an authentication error cannot replay a
+ * different concurrent request.
  */
 class MCP_API OAuthClientTransport final : public ITransport {
    public:
@@ -109,15 +121,18 @@ class MCP_API OAuthClientTransport final : public ITransport {
     /** @brief What the wrapped transport does. */
     [[nodiscard]] bool overlapping_writes() const noexcept override;
 
+    /** @brief What the wrapped transport carries. */
+    [[nodiscard]] std::optional<DeprecatedFeature> deprecated_feature() const noexcept override;
+
     /**
-     * @brief Report to @p observer while a write waits for Authenticator::try_handle_challenge().
+     * @brief Report to @p handler while a write waits for Authenticator::try_handle_challenge().
      *
      * @details The challenge can run an interactive authorization, whose time is the user's and not
-     * the request's. The observer is told when a write begins and ends that wait, keyed by the
+     * the request's. The handler is told when a write begins and ends that wait, keyed by the
      * request's correlation key; Client uses it to stop the request's deadline while it lasts. A
      * refresh runs no such prompt and is not reported.
      */
-    void set_interaction_observer(InteractionObserver observer) override;
+    void set_interaction_handler(InteractionHandler handler) override;
 
    private:
     struct Impl;

@@ -275,7 +275,7 @@ TEST(ClientSyncTest, AProgressTokenTheParamsNameIsKept) {
     EXPECT_EQ(routed, (std::vector<std::string>(2, mcp::ProgressToken{"mine"}.correlation_key())));
     EXPECT_TRUE(unrouted.empty());
 
-    // Without a callback the same notifications go to Client::on_progress, as before.
+    // Without a callback the same notifications go to Client::on_progress.
     static_cast<void>(client.sync().send_request("tools/call", call));
     EXPECT_EQ(unrouted, (std::vector<std::string>(2, mcp::ProgressToken{"mine"}.correlation_key())));
     EXPECT_EQ(routed.size(), 2U);
@@ -621,7 +621,7 @@ TEST(ClientSyncTest, ATaskIsDrivenThroughItsBlockingHandle) {
     mcp::TaskOptions tasks;
     tasks.store = std::make_shared<mcp::InMemoryTaskStore>();
     tasks.poll_interval = std::chrono::milliseconds(5);
-    tasks.warning_handler = [](const std::string&) {};
+    tasks.on_warning = [](std::string_view) {};
     server.enable_tasks(tasks);
     server.set_tool_task_mode("ask", mcp::ToolTaskMode::eAuto);
     server.set_tool_task_mode("cancellable", mcp::ToolTaskMode::eAuto);
